@@ -1,4 +1,5 @@
 use crate::icons::{dsh_icon, plus_icon, shield_icon};
+use crate::overlay::{ActiveOverlay, InputFocus};
 use crate::state::HarnessApp;
 use crate::theme::HarnessTheme;
 use gpui::{
@@ -37,6 +38,8 @@ pub fn render_composer(
     let telemetry = &session.telemetry;
     let has_text = !app.composer_text.trim().is_empty();
     let show_slash = app.composer_text.starts_with('/') && !app.composer_text.contains(' ');
+    let mode_open = app.overlay == ActiveOverlay::ModeMenu;
+    let model_open = app.overlay == ActiveOverlay::ModelMenu;
 
     let cursor_pos = app.cursor_pos.min(app.composer_text.len());
     let (before_cursor, after_cursor) = if app.composer_text.is_char_boundary(cursor_pos) {
@@ -85,7 +88,8 @@ pub fn render_composer(
                                 .cursor_text()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     window.focus(&this.focus_handle);
-                                    this.close_popovers();
+                                    this.overlay.close();
+                                    this.input_focus = InputFocus::Composer;
                                     this.cursor_visible = true;
                                     cx.notify();
                                 }))
@@ -182,10 +186,8 @@ pub fn render_composer(
                                                 .flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .when(app.mode_dropdown_open, |d| {
-                                                    d.bg(theme.hover_bg)
-                                                })
-                                                .when(!app.mode_dropdown_open, |d| {
+                                                .when(mode_open, |d| d.bg(theme.hover_bg))
+                                                .when(!mode_open, |d| {
                                                     d.hover(|s| s.bg(theme.hover_bg))
                                                 })
                                                 .text_xs()
@@ -194,9 +196,7 @@ pub fn render_composer(
                                                     cx.stop_propagation();
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    let next = !this.mode_dropdown_open;
-                                                    this.close_popovers();
-                                                    this.mode_dropdown_open = next;
+                                                    this.overlay.toggle(ActiveOverlay::ModeMenu);
                                                     cx.notify();
                                                 }))
                                                 .child(shield_icon(
@@ -209,7 +209,7 @@ pub fn render_composer(
                                                 ))
                                                 .child(mode_label)
                                                 .child(dsh_icon(
-                                                    if app.mode_dropdown_open {
+                                                    if mode_open {
                                                         "chevron-up-outline"
                                                     } else {
                                                         "chevron-down-outline"
@@ -234,10 +234,8 @@ pub fn render_composer(
                                                 .flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .when(app.model_dropdown_open, |d| {
-                                                    d.bg(theme.hover_bg)
-                                                })
-                                                .when(!app.model_dropdown_open, |d| {
+                                                .when(model_open, |d| d.bg(theme.hover_bg))
+                                                .when(!model_open, |d| {
                                                     d.hover(|s| s.bg(theme.hover_bg))
                                                 })
                                                 .text_xs()
@@ -247,14 +245,12 @@ pub fn render_composer(
                                                     cx.stop_propagation();
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    let next = !this.model_dropdown_open;
-                                                    this.close_popovers();
-                                                    this.model_dropdown_open = next;
+                                                    this.overlay.toggle(ActiveOverlay::ModelMenu);
                                                     cx.notify();
                                                 }))
                                                 .child(active_model_name)
                                                 .child(dsh_icon(
-                                                    if app.model_dropdown_open {
+                                                    if model_open {
                                                         "chevron-up-outline"
                                                     } else {
                                                         "chevron-down-outline"
@@ -397,7 +393,7 @@ pub fn render_composer(
                         )
                     })
                 })
-                .when(app.mode_dropdown_open, |col| {
+                .when(mode_open, |col| {
                     col.child(
                         deferred(
                             div()
@@ -435,7 +431,7 @@ pub fn render_composer(
                                         .gap_2()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_active_mode(target_mode);
-                                            this.mode_dropdown_open = false;
+                                            this.overlay.close();
                                             cx.notify();
                                         }))
                                         .child(
@@ -463,7 +459,7 @@ pub fn render_composer(
                         .with_priority(10),
                     )
                 })
-                .when(app.model_dropdown_open, |col| {
+                .when(model_open, |col| {
                     col.child(
                         deferred(
                             div()
@@ -500,7 +496,7 @@ pub fn render_composer(
                                         .text_xs()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_model(mid.clone());
-                                            this.model_dropdown_open = false;
+                                            this.overlay.close();
                                             cx.notify();
                                         }))
                                         .child(

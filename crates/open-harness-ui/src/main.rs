@@ -1,9 +1,12 @@
+mod actions;
 mod assets;
 mod chat_view;
 mod composer;
 mod icons;
+mod overlay;
 mod settings_modal;
 mod sidebar;
+mod sidebar_menus;
 mod state;
 mod theme;
 mod trajectory;

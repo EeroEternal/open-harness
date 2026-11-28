@@ -29,15 +29,12 @@ impl HarnessStore {
 
     pub fn load_providers(&self) -> Vec<ModelProvider> {
         let path = self.providers_file();
-        if path.exists() {
-            if let Ok(data) = std::fs::read_to_string(&path) {
-                if let Ok(providers) = serde_json::from_str::<Vec<ModelProvider>>(&data) {
-                    if !providers.is_empty() {
+        if path.exists()
+            && let Ok(data) = std::fs::read_to_string(&path)
+                && let Ok(providers) = serde_json::from_str::<Vec<ModelProvider>>(&data)
+                    && !providers.is_empty() {
                         return providers;
                     }
-                }
-            }
-        }
         default_providers()
     }
 

@@ -182,8 +182,8 @@ impl DshRpcClient {
                     if let Some(method) = msg.get("method").and_then(|m| m.as_str()) {
                         // Server-to-client request (approval/request or user-question/ask)
                         if method == "approval/request" {
-                            if let Some(params) = msg.get("params") {
-                                if let Ok(parsed) =
+                            if let Some(params) = msg.get("params")
+                                && let Ok(parsed) =
                                     serde_json::from_value::<ApprovalRequestParams>(params.clone())
                                 {
                                     let _ = event_tx.send(DshIncomingEvent::ApprovalRequest {
@@ -191,10 +191,9 @@ impl DshRpcClient {
                                         params: parsed,
                                     });
                                 }
-                            }
-                        } else if method == "user-question/ask" {
-                            if let Some(params) = msg.get("params") {
-                                if let Ok(parsed) =
+                        } else if method == "user-question/ask"
+                            && let Some(params) = msg.get("params")
+                                && let Ok(parsed) =
                                     serde_json::from_value::<UserQuestionRequest>(params.clone())
                                 {
                                     let _ = event_tx.send(DshIncomingEvent::UserQuestionRequest {
@@ -202,20 +201,17 @@ impl DshRpcClient {
                                         params: parsed,
                                     });
                                 }
-                            }
-                        }
                         continue;
                     }
 
-                    if let Some(id_u64) = id_val.as_u64() {
-                        if let Some(tx) = pending_reader.lock().await.remove(&id_u64) {
+                    if let Some(id_u64) = id_val.as_u64()
+                        && let Some(tx) = pending_reader.lock().await.remove(&id_u64) {
                             if let Some(err) = msg.get("error") {
                                 let _ = tx.send(Err(anyhow::anyhow!("RPC error: {}", err)));
                             } else {
                                 let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                             }
                         }
-                    }
                     continue;
                 }
 

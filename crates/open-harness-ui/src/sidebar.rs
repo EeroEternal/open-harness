@@ -1,5 +1,6 @@
 use crate::icons::{dsh_icon, search_icon, sidebar_icon, sliders_icon};
-use crate::settings_modal::SettingsTab;
+use crate::overlay::{ActiveOverlay, InputFocus};
+use crate::sidebar_menus::{render_user_menu_popover, render_ws_filter_popover};
 use crate::state::{
     ActiveSection, ArchiveFilter, HarnessApp, WorkspaceGroupBy, WorkspaceOrderBy,
 };
@@ -15,6 +16,9 @@ pub fn render_sidebar(
 ) -> impl IntoElement {
     let active_session_id = app.active_session_id;
     let query_lower = app.search_query.trim().to_lowercase();
+    let search_open = app.input_focus == InputFocus::Search;
+    let filter_open = app.overlay == ActiveOverlay::WorkspaceFilter;
+    let user_menu_open = app.overlay == ActiveOverlay::UserMenu;
 
     // Sort workspaces according to OrderBy
     let mut ws_indices: Vec<usize> = (0..app.workspaces.len()).collect();
@@ -191,9 +195,11 @@ pub fn render_sidebar(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.search_open = !this.search_open;
-                                    if !this.search_open {
+                                    if this.input_focus == InputFocus::Search {
+                                        this.input_focus = InputFocus::Composer;
                                         this.search_query.clear();
+                                    } else {
+                                        this.input_focus = InputFocus::Search;
                                     }
                                     cx.notify();
                                 }))
@@ -208,17 +214,13 @@ pub fn render_sidebar(
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .when(app.ws_filter_menu_open, |d| d.bg(theme.active_item_bg))
-                                .when(!app.ws_filter_menu_open, |d| {
-                                    d.hover(|s| s.bg(theme.hover_bg))
-                                })
+                                .when(filter_open, |d| d.bg(theme.active_item_bg))
+                                .when(!filter_open, |d| d.hover(|s| s.bg(theme.hover_bg)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = !this.ws_filter_menu_open;
-                                    this.close_popovers();
-                                    this.ws_filter_menu_open = next;
+                                    this.overlay.toggle(ActiveOverlay::WorkspaceFilter);
                                     cx.notify();
                                 }))
                                 .child(sliders_icon(theme.text_secondary)),
@@ -250,7 +252,7 @@ pub fn render_sidebar(
                 ),
         )
         // Optional Search Input
-        .when(app.search_open, |s| {
+        .when(search_open, |s| {
             s.child(
                 div()
                     .mb_2()
@@ -319,7 +321,7 @@ pub fn render_sidebar(
                     let show_all = app.show_all_sessions.contains(&ws_id) || !query_lower.is_empty();
                     let visible_limit = if show_all { filtered.len() } else { 5 };
                     let hidden_count = filtered.len().saturating_sub(visible_limit);
-                    let menu_open = app.ws_context_menu_id == Some(ws_id);
+                    let menu_open = app.overlay == ActiveOverlay::WorkspaceContext(ws_id);
 
                     div()
                         .relative()
@@ -391,15 +393,11 @@ pub fn render_sidebar(
                                                     )
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
-                                                            let next = if this.ws_context_menu_id
-                                                                == Some(ws_id)
-                                                            {
-                                                                None
-                                                            } else {
-                                                                Some(ws_id)
-                                                            };
-                                                            this.close_popovers();
-                                                            this.ws_context_menu_id = next;
+                                                            this.overlay.toggle(
+                                                                ActiveOverlay::WorkspaceContext(
+                                                                    ws_id,
+                                                                ),
+                                                            );
                                                             cx.notify();
                                                         },
                                                     ))
@@ -466,7 +464,7 @@ pub fn render_sidebar(
                                                 .text_color(theme.text_primary)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.reveal_workspace_in_finder(ws_id);
-                                                    this.ws_context_menu_id = None;
+                                                    this.overlay.close();
                                                     cx.notify();
                                                 }))
                                                 .child("📁  Show in Finder"),
@@ -502,7 +500,8 @@ pub fn render_sidebar(
                                     let is_pinned = sess.pinned;
                                     let is_active = sess_id == active_session_id
                                         && app.active_section == ActiveSection::Session;
-                                    let is_renaming = app.renaming_session_id == Some(sess_id);
+                                    let is_renaming =
+                                        app.input_focus == InputFocus::RenameSession(sess_id);
 
                                     div()
                                         .id(gpui::SharedString::from(format!("sess-{}", sess_id)))
@@ -694,9 +693,7 @@ pub fn render_sidebar(
                     cx.stop_propagation();
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                    let next = !this.user_menu_open;
-                    this.close_popovers();
-                    this.user_menu_open = next;
+                    this.overlay.toggle(ActiveOverlay::UserMenu);
                     cx.notify();
                 }))
                 .child(
@@ -719,253 +716,13 @@ pub fn render_sidebar(
                         .child("lipi"),
                 ),
         )
-        // Deferred Workspaces Sort/Filter Popover (Screenshot 10)
-        .when(app.ws_filter_menu_open, |sb| {
-            sb.child(
-                deferred(
-                    div()
-                        .absolute()
-                        .left(px(12.0))
-                        .top(px(240.0))
-                        .w(px(236.0))
-                        .p_2()
-                        .rounded_xl()
-                        .bg(theme.card_bg)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .child(menu_heading("Group by", theme))
-                        .child(filter_opt(
-                            "grp-ws",
-                            "📁  WorkSpace",
-                            app.ws_group_by == WorkspaceGroupBy::Workspace,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_group_by = WorkspaceGroupBy::Workspace;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(filter_opt(
-                            "grp-flat",
-                            "☰  In one list",
-                            app.ws_group_by == WorkspaceGroupBy::InOneList,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_group_by = WorkspaceGroupBy::InOneList;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().my_1().h(px(1.0)).bg(theme.border_subtle))
-                        .child(menu_heading("Order by", theme))
-                        .child(filter_opt(
-                            "ord-man",
-                            "↕  Manual",
-                            app.ws_order_by == WorkspaceOrderBy::Manual,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_order_by = WorkspaceOrderBy::Manual;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(filter_opt(
-                            "ord-upd",
-                            "◷  Last updated",
-                            app.ws_order_by == WorkspaceOrderBy::LastUpdated,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_order_by = WorkspaceOrderBy::LastUpdated;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(div().my_1().h(px(1.0)).bg(theme.border_subtle))
-                        .child(menu_heading("Filter sessions", theme))
-                        .child(filter_opt(
-                            "flt-hide",
-                            "Hide archived",
-                            app.ws_archive_filter == ArchiveFilter::HideArchived,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_archive_filter = ArchiveFilter::HideArchived;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(filter_opt(
-                            "flt-all",
-                            "All conversations",
-                            app.ws_archive_filter == ArchiveFilter::All,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_archive_filter = ArchiveFilter::All;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        ))
-                        .child(filter_opt(
-                            "flt-arch",
-                            "Archived only",
-                            app.ws_archive_filter == ArchiveFilter::ArchivedOnly,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.ws_archive_filter = ArchiveFilter::ArchivedOnly;
-                                this.ws_filter_menu_open = false;
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .with_priority(30),
-            )
+        // Deferred Workspaces Sort/Filter Popover
+        .when(filter_open, |sb| {
+            sb.child(render_ws_filter_popover(app, theme, cx))
         })
-        // Deferred User Menu Popover (Screenshot 2: Settings ⌘, / Feedback / Sign out)
-        .when(app.user_menu_open, |sb| {
-            sb.child(
-                deferred(
-                    div()
-                        .absolute()
-                        .left(px(12.0))
-                        .bottom(px(52.0))
-                        .w(px(210.0))
-                        .p_1p5()
-                        .rounded_xl()
-                        .bg(theme.card_bg)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                                .child(
-                                    div()
-                                        .id("user-menu-settings")
-                                        .px_2p5()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover_bg))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(theme.text_primary)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.user_menu_open = false;
-                                            this.settings_tab = SettingsTab::General;
-                                            this.settings_open = true;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(dsh_icon(
-                                                    "settings-outline",
-                                                    14.0,
-                                                    theme.text_secondary,
-                                                ))
-                                                .child("Settings"),
-                                        )
-                                        .child(div().text_color(theme.text_muted).child("⌘,")),
-                                )
-                                .child(
-                                    div()
-                                        .id("user-menu-feedback")
-                                        .px_2p5()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover_bg))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_xs()
-                                        .text_color(theme.text_primary)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.user_menu_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(dsh_icon(
-                                            "paper-plane-outline",
-                                            14.0,
-                                            theme.text_secondary,
-                                        ))
-                                        .child("Feedback"),
-                                )
-                                .child(
-                                    div()
-                                        .id("user-menu-signout")
-                                        .px_2p5()
-                                        .py_2()
-                                        .rounded_lg()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.hover_bg))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_xs()
-                                        .text_color(theme.text_primary)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.user_menu_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child(dsh_icon(
-                                            "right-up-outline",
-                                            14.0,
-                                            theme.text_secondary,
-                                        ))
-                                        .child("Sign out"),
-                                ),
-                )
-                .with_priority(30),
-            )
-        })
-}
-
-fn menu_heading(label: &'static str, theme: &HarnessTheme) -> impl IntoElement {
-    div()
-        .px_2()
-        .py_0p5()
-        .text_xs()
-        .text_color(theme.text_muted)
-        .child(label)
-}
-
-fn filter_opt(
-    id: &'static str,
-    label: &'static str,
-    checked: bool,
-    theme: &HarnessTheme,
-    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2()
-        .py_1p5()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.hover_bg))
-        .flex()
-        .items_center()
-        .justify_between()
-        .text_xs()
-        .text_color(theme.text_primary)
-        .on_click(on_click)
-        .child(label)
-        .when(checked, |d| {
-            d.child(div().text_color(theme.accent_blue).child("✓"))
+        // Deferred User Menu Popover
+        .when(user_menu_open, |sb| {
+            sb.child(render_user_menu_popover(theme, cx))
         })
 }
 

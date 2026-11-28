@@ -44,11 +44,10 @@ pub struct ModelProvider {
 
 impl ModelProvider {
     pub fn resolved_api_key(&self) -> String {
-        if let Some(k) = &self.api_key {
-            if !k.trim().is_empty() {
+        if let Some(k) = &self.api_key
+            && !k.trim().is_empty() {
                 return k.trim().to_string();
             }
-        }
         std::env::var(&self.api_key_env).unwrap_or_default()
     }
 }

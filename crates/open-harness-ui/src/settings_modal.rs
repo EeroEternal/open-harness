@@ -1,4 +1,5 @@
 use crate::icons::dsh_icon;
+use crate::overlay::{ActiveOverlay, DialogSize, InputFocus};
 use crate::state::HarnessApp;
 use crate::theme::{AppearanceMode, HarnessTheme};
 use gpui::{Context, IntoElement, MouseButton, ParentElement, Styled, div, prelude::*, px};
@@ -14,9 +15,11 @@ pub enum SettingsTab {
 
 pub fn render_settings_modal(
     app: &HarnessApp,
+    active_tab: SettingsTab,
     theme: &HarnessTheme,
     cx: &mut Context<HarnessApp>,
 ) -> impl IntoElement {
+    let (modal_w, modal_h) = DialogSize::Large.dimensions();
     div()
         .id("settings-backdrop")
         .absolute()
@@ -28,15 +31,15 @@ pub fn render_settings_modal(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
-                this.settings_open = false;
+                this.close_settings();
                 cx.notify();
             }),
         )
         .child(
             div()
                 .id("settings-dialog")
-                .w(px(760.0))
-                .h(px(560.0))
+                .w(modal_w)
+                .h(modal_h)
                 .rounded_2xl()
                 .bg(theme.card_bg)
                 .border_1()
@@ -99,7 +102,7 @@ pub fn render_settings_modal(
                                         .text_sm()
                                         .text_color(theme.text_secondary)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.settings_open = false;
+                                            this.close_settings();
                                             cx.notify();
                                         }))
                                         .child(dsh_icon(
@@ -131,7 +134,7 @@ pub fn render_settings_modal(
                                     "set-tab-account",
                                     "user-outline",
                                     "Account",
-                                    app.settings_tab == SettingsTab::Account,
+                                    active_tab == SettingsTab::Account,
                                     SettingsTab::Account,
                                     theme,
                                     cx,
@@ -140,7 +143,7 @@ pub fn render_settings_modal(
                                     "set-tab-general",
                                     "settings-outline",
                                     "General",
-                                    app.settings_tab == SettingsTab::General,
+                                    active_tab == SettingsTab::General,
                                     SettingsTab::General,
                                     theme,
                                     cx,
@@ -149,7 +152,7 @@ pub fn render_settings_modal(
                                     "set-tab-models",
                                     "database-outline",
                                     "Models",
-                                    app.settings_tab == SettingsTab::Models,
+                                    active_tab == SettingsTab::Models,
                                     SettingsTab::Models,
                                     theme,
                                     cx,
@@ -158,7 +161,7 @@ pub fn render_settings_modal(
                                     "set-tab-plugins",
                                     "sliders-two-outline",
                                     "Built-in plugins",
-                                    app.settings_tab == SettingsTab::BuiltInPlugins,
+                                    active_tab == SettingsTab::BuiltInPlugins,
                                     SettingsTab::BuiltInPlugins,
                                     theme,
                                     cx,
@@ -167,7 +170,7 @@ pub fn render_settings_modal(
                                     "set-tab-presets",
                                     "agent-preset-outline",
                                     "Agent presets",
-                                    app.settings_tab == SettingsTab::AgentPresets,
+                                    active_tab == SettingsTab::AgentPresets,
                                     SettingsTab::AgentPresets,
                                     theme,
                                     cx,
@@ -181,7 +184,7 @@ pub fn render_settings_modal(
                                 .min_w_0()
                                 .overflow_y_scroll()
                                 .pr_2()
-                                .child(match app.settings_tab {
+                                .child(match active_tab {
                                     SettingsTab::Account => render_account_tab(theme).into_any_element(),
                                     SettingsTab::General => {
                                         render_general_tab(app, theme, cx).into_any_element()
@@ -229,7 +232,7 @@ fn settings_nav_item(
         })
         .text_color(theme.text_primary)
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.settings_tab = tab;
+            this.overlay = ActiveOverlay::Settings(tab);
             cx.notify();
         }))
         .child(dsh_icon(icon_name, 15.0, theme.text_secondary))
@@ -536,7 +539,10 @@ fn render_models_tab(
             let has_key = !p.resolved_api_key().is_empty();
             let pid = p.id.clone();
             let pid_click = pid.clone();
-            let is_editing = app.editing_provider_id.as_deref() == Some(pid.as_str());
+            let is_editing = matches!(
+                &app.input_focus,
+                InputFocus::EditProviderKey(id) if id == &pid
+            );
             let masked = if app.provider_key_buffer.len() > 10 {
                 format!(
                     "{}...{}|",
