@@ -4,7 +4,7 @@ use crate::state::{HarnessApp, PendingApproval, PendingUserQuestion};
 use chrono::Utc;
 use gpui::{Context, KeyDownEvent, Window};
 use open_harness_core::{
-    ChatCompletionMessage, DshIncomingEvent, LlmClient, Message, MessageRole, Session,
+    ChatCompletionMessage, DshIncomingEvent, LlmClient, Message, MessageRole, Session, StreamEvent,
     TelemetryStats, TrajectoryStep, parse_markdown_blocks,
 };
 use uuid::Uuid;
@@ -137,6 +137,9 @@ impl HarnessApp {
         self.composer_text.clear();
         self.cursor_pos = 0;
         self.session_drafts.remove(&self.active_session_id);
+        if let Some(idx) = &self.search_index {
+            let _ = idx.save_draft(self.active_session_id, "");
+        }
         self.overlay.close();
 
         if prompt == "/clear" {
@@ -236,81 +239,112 @@ impl HarnessApp {
 
         let started = std::time::Instant::now();
         let ctx_window = model_cfg.context_window;
+        let assistant_msg_id = Uuid::new_v4();
+        if let Some(sess) = self.active_session_mut() {
+            sess.messages.push(Message {
+                id: assistant_msg_id,
+                role: MessageRole::Assistant,
+                blocks: vec![],
+                raw_markdown: String::new(),
+                usage_tokens: None,
+                elapsed_label: None,
+                created_at: Utc::now(),
+            });
+        }
         self.is_generating = true;
         cx.notify();
 
+        let mut rx = {
+            let _guard = rt.enter();
+            let client = LlmClient::new();
+            client.complete_stream(provider_cfg, model_cfg, history)
+        };
+
         cx.spawn(async move |this, cx| {
-            let reply = rt
-                .spawn(async move {
-                    let client = LlmClient::new();
-                    client.complete(&provider_cfg, &model_cfg, history).await
-                })
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
+            while let Some(ev) = rx.recv().await {
+                let is_terminal = matches!(ev, StreamEvent::Done(_) | StreamEvent::Error(_));
+                let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
 
-            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-
-            let _ = this.update(cx, |app, cx| {
-                app.is_generating = false;
-                if let Some(ws) = app.workspaces.iter_mut().find(|w| w.id == target_ws)
-                    && let Some(sess) = ws.sessions.iter_mut().find(|s| s.id == target_sess) {
-                        let (text, comp_tok, total_tok, cached_tok, prompt_tok) = match reply {
-                            Ok(res) => (
-                                res.content,
-                                res.completion_tokens,
-                                res.total_tokens,
-                                res.cached_tokens,
-                                res.prompt_tokens,
-                            ),
-                            Err(err) => (format!("Error: {}", err), 0, 0, 0, 0),
-                        };
-                        sess.messages.push(Message {
-                            id: Uuid::new_v4(),
-                            role: MessageRole::Assistant,
-                            blocks: parse_markdown_blocks(&text),
-                            raw_markdown: text.clone(),
-                            usage_tokens: Some(total_tok),
-                            elapsed_label: Some(format!(
-                                "{:02}:{:02}",
-                                (elapsed_ms / 1000) / 60,
-                                (elapsed_ms / 1000) % 60
-                            )),
-                            created_at: Utc::now(),
-                        });
-                        let idx = sess.trajectory.len() + 1;
-                        let turn = sess.telemetry.turns.max(1);
-                        sess.trajectory.push(TrajectoryStep {
-                            step_index: idx,
-                            kind: "ASSISTANT".into(),
-                            turn,
-                            tool_name: "assistant".into(),
-                            summary: text.chars().take(120).collect(),
-                            payload_json: serde_json::json!({
-                                "prompt_tokens": prompt_tok,
-                                "completion_tokens": comp_tok,
-                                "cached_tokens": cached_tok,
-                            })
-                            .to_string(),
-                            result_preview: text,
-                            schema_desc: "Direct LLM response".into(),
-                            started_at: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                            status: "Completed".into(),
-                            duration_ms: elapsed_ms,
-                            tokens: total_tok,
-                        });
-                        update_telemetry_exact(
-                            sess,
-                            prompt_tok,
-                            comp_tok,
-                            total_tok,
-                            cached_tok,
-                            elapsed_ms,
-                            ctx_window,
-                        );
+                let _ = this.update(cx, |app, cx| {
+                    if let Some(ws) = app.workspaces.iter_mut().find(|w| w.id == target_ws)
+                        && let Some(sess) = ws.sessions.iter_mut().find(|s| s.id == target_sess)
+                    {
+                        match ev {
+                            StreamEvent::Delta(chunk) => {
+                                if let Some(msg) =
+                                    sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
+                                {
+                                    msg.raw_markdown.push_str(&chunk);
+                                    msg.blocks = parse_markdown_blocks(&msg.raw_markdown);
+                                }
+                            }
+                            StreamEvent::Done(res) => {
+                                app.is_generating = false;
+                                if let Some(msg) =
+                                    sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
+                                {
+                                    msg.raw_markdown = res.content.clone();
+                                    msg.blocks = parse_markdown_blocks(&res.content);
+                                    msg.usage_tokens = Some(res.total_tokens);
+                                    msg.elapsed_label = Some(format!(
+                                        "{:02}:{:02}",
+                                        (elapsed_ms / 1000) / 60,
+                                        (elapsed_ms / 1000) % 60
+                                    ));
+                                }
+                                let idx = sess.trajectory.len() + 1;
+                                let turn = sess.telemetry.turns.max(1);
+                                sess.trajectory.push(TrajectoryStep {
+                                    step_index: idx,
+                                    kind: "ASSISTANT".into(),
+                                    turn,
+                                    tool_name: "assistant".into(),
+                                    summary: res.content.chars().take(120).collect(),
+                                    payload_json: serde_json::json!({
+                                        "prompt_tokens": res.prompt_tokens,
+                                        "completion_tokens": res.completion_tokens,
+                                        "cached_tokens": res.cached_tokens,
+                                    })
+                                    .to_string(),
+                                    result_preview: res.content,
+                                    schema_desc: "Streaming LLM response".into(),
+                                    started_at: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    status: "Completed".into(),
+                                    duration_ms: elapsed_ms,
+                                    tokens: res.total_tokens,
+                                });
+                                update_telemetry_exact(
+                                    sess,
+                                    res.prompt_tokens,
+                                    res.completion_tokens,
+                                    res.total_tokens,
+                                    res.cached_tokens,
+                                    elapsed_ms,
+                                    ctx_window,
+                                );
+                            }
+                            StreamEvent::Error(err) => {
+                                app.is_generating = false;
+                                if let Some(msg) =
+                                    sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
+                                {
+                                    let text = format!("Error: {}", err);
+                                    msg.raw_markdown = text.clone();
+                                    msg.blocks = parse_markdown_blocks(&text);
+                                }
+                            }
+                        }
                     }
-                let _ = app.store.save(&app.workspaces);
-                cx.notify();
-            });
+                    if is_terminal {
+                        app.persist_workspaces();
+                    }
+                    cx.notify();
+                });
+
+                if is_terminal {
+                    break;
+                }
+            }
         })
         .detach();
     }

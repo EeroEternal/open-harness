@@ -12,8 +12,8 @@ use gpui::{
 use open_harness_core::dsh_rpc::{ApprovalRequestParams, UserQuestionRequest};
 use open_harness_core::model::default_models;
 use open_harness_core::{
-    AccessMode, DshRpcClient, HarnessStore, ModelConfig, ModelProvider, Session, SessionTab,
-    TelemetryStats, Workspace, discover_dsh_binary,
+    AccessMode, DshRpcClient, HarnessStore, ModelConfig, ModelProvider, SearchIndex, Session,
+    SessionTab, TelemetryStats, Workspace, discover_dsh_binary,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -60,6 +60,7 @@ pub struct PendingUserQuestion {
 
 pub struct HarnessApp {
     pub store: HarnessStore,
+    pub search_index: Option<SearchIndex>,
     pub workspaces: Vec<Workspace>,
     pub active_workspace_id: Uuid,
     pub active_session_id: Uuid,
@@ -103,9 +104,16 @@ impl HarnessApp {
         let data_dir = std::env::var("HOME")
             .map(|h| std::path::PathBuf::from(h).join(".open-harness"))
             .unwrap_or_else(|_| std::path::PathBuf::from(".open-harness"));
-        let store = HarnessStore::new(data_dir);
+        let store = HarnessStore::new(&data_dir);
         let workspaces = store.load_or_seed().unwrap_or_default();
         let providers = store.load_providers();
+        let mut search_index = SearchIndex::open(data_dir.join("index.db")).ok();
+        let session_drafts = if let Some(idx) = search_index.as_mut() {
+            let _ = idx.reindex_workspaces(&workspaces);
+            idx.load_drafts()
+        } else {
+            HashMap::new()
+        };
 
         let active_workspace_id = workspaces.first().map(|w| w.id).unwrap_or_else(Uuid::new_v4);
         let active_session_id = workspaces
@@ -121,8 +129,15 @@ impl HarnessApp {
                 .expect("tokio runtime"),
         );
 
+        let initial_draft = session_drafts
+            .get(&active_session_id)
+            .cloned()
+            .unwrap_or_default();
+        let initial_cursor = initial_draft.len();
+
         let app = Self {
             store,
+            search_index,
             workspaces,
             active_workspace_id,
             active_session_id,
@@ -135,9 +150,9 @@ impl HarnessApp {
             show_all_sessions: HashSet::new(),
             models: default_models(),
             providers,
-            composer_text: String::new(),
-            cursor_pos: 0,
-            session_drafts: HashMap::new(),
+            composer_text: initial_draft,
+            cursor_pos: initial_cursor,
+            session_drafts,
             ws_group_by: WorkspaceGroupBy::Workspace,
             ws_order_by: WorkspaceOrderBy::LastUpdated,
             ws_archive_filter: ArchiveFilter::HideArchived,
@@ -278,6 +293,9 @@ impl HarnessApp {
         if old_id == new_session_id {
             return;
         }
+        if let Some(idx) = &self.search_index {
+            let _ = idx.save_draft(old_id, &self.composer_text);
+        }
         if self.composer_text.is_empty() {
             self.session_drafts.remove(&old_id);
         } else {
@@ -290,6 +308,13 @@ impl HarnessApp {
             .cloned()
             .unwrap_or_default();
         self.cursor_pos = self.composer_text.len();
+    }
+
+    pub fn persist_workspaces(&mut self) {
+        let _ = self.store.save(&self.workspaces);
+        if let Some(idx) = self.search_index.as_mut() {
+            let _ = idx.reindex_workspaces(&self.workspaces);
+        }
     }
 
     pub fn select_session(&mut self, ws_id: Uuid, sess_id: Uuid) {

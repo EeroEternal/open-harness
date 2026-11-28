@@ -16,6 +16,14 @@ pub fn render_sidebar(
 ) -> impl IntoElement {
     let active_session_id = app.active_session_id;
     let query_lower = app.search_query.trim().to_lowercase();
+    let fts_hits = if !query_lower.is_empty() {
+        app.search_index
+            .as_ref()
+            .map(|idx| idx.search_sessions(&query_lower))
+            .unwrap_or_default()
+    } else {
+        std::collections::HashSet::new()
+    };
     let search_open = app.input_focus == InputFocus::Search;
     let filter_open = app.overlay == ActiveOverlay::WorkspaceFilter;
     let user_menu_open = app.overlay == ActiveOverlay::UserMenu;
@@ -302,7 +310,8 @@ pub fn render_sidebar(
                             };
                             let query_ok = query_lower.is_empty()
                                 || s.title.to_lowercase().contains(&query_lower)
-                                || ws.name.to_lowercase().contains(&query_lower);
+                                || ws.name.to_lowercase().contains(&query_lower)
+                                || fts_hits.contains(&s.id);
                             arch_ok && query_ok
                         })
                         .collect();
