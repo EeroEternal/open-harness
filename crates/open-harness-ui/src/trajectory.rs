@@ -21,15 +21,25 @@ pub fn render_trajectory(
     cx: &mut Context<HarnessApp>,
 ) -> impl IntoElement {
     let tq = app.trajectory_query.trim().to_lowercase();
-    let filtered_steps: Vec<&TrajectoryStep> = steps
+    let mut filtered_steps: Vec<&TrajectoryStep> = steps
         .iter()
         .filter(|s| {
-            tq.is_empty()
+            let kind_ok = match s.kind.as_str() {
+                "USER" => app.traj_show_turns,
+                "TOOL" => app.traj_show_calls,
+                "ASSISTANT" => app.traj_show_subcalls,
+                _ => true,
+            };
+            let query_ok = tq.is_empty()
                 || s.tool_name.to_lowercase().contains(&tq)
                 || s.kind.to_lowercase().contains(&tq)
-                || s.summary.to_lowercase().contains(&tq)
+                || s.summary.to_lowercase().contains(&tq);
+            kind_ok && query_ok
         })
         .collect();
+    if app.traj_sort_duration {
+        filtered_steps.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms));
+    }
     let search_focused = app.input_focus == InputFocus::TrajectorySearch;
     let selected_step = app
         .selected_trajectory_step
@@ -55,20 +65,62 @@ pub fn render_trajectory(
                     div()
                         .flex()
                         .items_center()
-                        .gap_4()
+                        .gap_2()
                         .text_xs()
-                        .text_color(theme.text_secondary)
                         .child(
                             div()
+                                .id("traj-flt-dur")
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .when(app.traj_sort_duration, |d| {
+                                    d.bg(theme.active_item_bg).text_color(theme.text_primary)
+                                })
+                                .when(!app.traj_sort_duration, |d| {
+                                    d.text_color(theme.text_secondary)
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                })
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.traj_sort_duration = !this.traj_sort_duration;
+                                    cx.notify();
+                                }))
                                 .child(dsh_icon("clock-outline", 13.0, theme.text_secondary))
                                 .child("Duration"),
                         )
-                        .child("Turns")
-                        .child("Calls")
-                        .child("Subcalls"),
+                        .child(traj_toggle_btn(
+                            "traj-flt-turns",
+                            "Turns",
+                            app.traj_show_turns,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.traj_show_turns = !this.traj_show_turns;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(traj_toggle_btn(
+                            "traj-flt-calls",
+                            "Calls",
+                            app.traj_show_calls,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.traj_show_calls = !this.traj_show_calls;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(traj_toggle_btn(
+                            "traj-flt-sub",
+                            "Subcalls",
+                            app.traj_show_subcalls,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                this.traj_show_subcalls = !this.traj_show_subcalls;
+                                cx.notify();
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -233,6 +285,30 @@ pub fn render_trajectory(
                     split.child(render_inspector_drawer(app, step, theme, cx))
                 }),
         )
+}
+
+fn traj_toggle_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &HarnessTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(theme.active_item_bg).text_color(theme.text_primary)
+        })
+        .when(!active, |d| {
+            d.text_color(theme.text_muted)
+                .hover(|s| s.bg(theme.hover_bg))
+        })
+        .on_click(on_click)
+        .child(label)
 }
 
 fn swimlane_row(

@@ -352,19 +352,38 @@ fn render_general_tab(
     theme: &HarnessTheme,
     cx: &mut Context<HarnessApp>,
 ) -> impl IntoElement {
+    let perm_label = format!("{} ⌄", app.settings.default_permission.label());
+    let lang_label = format!("{} ⌄", app.settings.language);
+    let font_label = format!("{} px ⌄", app.settings.font_size_px);
+    let work_label = format!("{} ⌄", app.settings.work_details);
+    let collapse_label = format!("{} ⌄", app.settings.collapse_work_details);
+
     div()
         .flex()
         .flex_col()
         .gap_5()
-        // Permission row
         .child(setting_row(
+            "set-perm",
             "Permission",
             "Choose the default permission mode for new sessions",
-            "Workspace Write ⌄",
+            perm_label,
             theme,
+            cx.listener(|this, _, _, cx| {
+                this.cycle_default_permission();
+                cx.notify();
+            }),
         ))
-        // Language row
-        .child(setting_row("Language", "", "English ⌄", theme))
+        .child(setting_row(
+            "set-lang",
+            "Language",
+            "",
+            lang_label,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                this.cycle_language();
+                cx.notify();
+            }),
+        ))
         // Appearance 3-card selector (Light / Dark / System)
         .child(
             div()
@@ -411,24 +430,38 @@ fn render_general_tab(
                         )),
                 ),
         )
-        // Font size
         .child(setting_row(
+            "set-font",
             "Font size",
             "Only affects conversation content",
-            "14 px ⌄",
+            font_label,
             theme,
+            cx.listener(|this, _, _, cx| {
+                this.cycle_font_size();
+                cx.notify();
+            }),
         ))
         .child(setting_row(
+            "set-work",
             "Work details",
             "Choose how much detail to show for tool calls",
-            "Standard ⌄",
+            work_label,
             theme,
+            cx.listener(|this, _, _, cx| {
+                this.cycle_work_details();
+                cx.notify();
+            }),
         ))
         .child(setting_row(
+            "set-collapse",
             "When to Collapse Work Details",
             "Choose when to automatically collapse work details",
-            "On completion ⌄",
+            collapse_label,
             theme,
+            cx.listener(|this, _, _, cx| {
+                this.cycle_collapse_work_details();
+                cx.notify();
+            }),
         ))
 }
 
@@ -473,10 +506,12 @@ fn appearance_card(
 }
 
 fn setting_row(
+    id: &'static str,
     title: &'static str,
     subtitle: &'static str,
-    value: &'static str,
+    value: String,
     theme: &HarnessTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
         .pb_3()
@@ -503,12 +538,16 @@ fn setting_row(
         )
         .child(
             div()
+                .id(id)
                 .px_3()
                 .py_1p5()
                 .rounded_lg()
                 .bg(theme.sidebar_bg)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover_bg))
                 .text_xs()
                 .text_color(theme.text_primary)
+                .on_click(on_click)
                 .child(value),
         )
 }
@@ -675,7 +714,7 @@ fn render_models_tab(
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(theme.text_primary)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_config_file();
+                    this.add_custom_provider();
                     cx.notify();
                 }))
                 .child("+ Add model provider"),

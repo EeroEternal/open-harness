@@ -5,8 +5,39 @@ use crate::session::{
 };
 use anyhow::Result;
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub default_permission: AccessMode,
+    pub language: String,
+    pub font_size_px: u8,
+    pub work_details: String,
+    pub collapse_work_details: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            default_permission: AccessMode::Standard,
+            language: "English".into(),
+            font_size_px: 14,
+            work_details: "Standard".into(),
+            collapse_work_details: "On completion".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredAutomationTask {
+    pub id: Uuid,
+    pub title: String,
+    pub schedule: String,
+    pub prompt: String,
+    pub status: String, // "enabled" | "paused" | "ended"
+}
 
 pub struct HarnessStore {
     root_dir: PathBuf,
@@ -25,6 +56,51 @@ impl HarnessStore {
 
     pub fn providers_file(&self) -> PathBuf {
         self.root_dir.join("providers.json")
+    }
+
+    pub fn settings_file(&self) -> PathBuf {
+        self.root_dir.join("settings.json")
+    }
+
+    pub fn automations_file(&self) -> PathBuf {
+        self.root_dir.join("automations.json")
+    }
+
+    pub fn load_settings(&self) -> AppSettings {
+        let path = self.settings_file();
+        if path.exists()
+            && let Ok(data) = std::fs::read_to_string(&path)
+            && let Ok(s) = serde_json::from_str::<AppSettings>(&data)
+        {
+            return s;
+        }
+        AppSettings::default()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        std::fs::create_dir_all(&self.root_dir)?;
+        std::fs::write(self.settings_file(), serde_json::to_string_pretty(settings)?)?;
+        Ok(())
+    }
+
+    pub fn load_automations(&self) -> Vec<StoredAutomationTask> {
+        let path = self.automations_file();
+        if path.exists()
+            && let Ok(data) = std::fs::read_to_string(&path)
+            && let Ok(tasks) = serde_json::from_str::<Vec<StoredAutomationTask>>(&data)
+        {
+            return tasks;
+        }
+        vec![]
+    }
+
+    pub fn save_automations(&self, tasks: &[StoredAutomationTask]) -> Result<()> {
+        std::fs::create_dir_all(&self.root_dir)?;
+        std::fs::write(
+            self.automations_file(),
+            serde_json::to_string_pretty(tasks)?,
+        )?;
+        Ok(())
     }
 
     pub fn load_providers(&self) -> Vec<ModelProvider> {

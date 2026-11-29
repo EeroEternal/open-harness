@@ -1,8 +1,10 @@
 use crate::right_panel::RightPanelMode;
-use crate::state::{AttachedFile, AutomationTab, AutomationTask, HarnessApp};
+use crate::state::{ActiveSection, AttachedFile, AutomationTab, AutomationTask, HarnessApp};
 use chrono::Utc;
 use gpui::{Context, PathPromptOptions};
-use open_harness_core::{Message, MessageRole, parse_markdown_blocks};
+use open_harness_core::{
+    Message, MessageRole, ModelProvider, ProviderKind, StoredAutomationTask, parse_markdown_blocks,
+};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -202,6 +204,25 @@ impl HarnessApp {
         PathBuf::from(raw)
     }
 
+    pub fn save_automations(&self) {
+        let stored: Vec<StoredAutomationTask> = self
+            .automation_tasks
+            .iter()
+            .map(|t| StoredAutomationTask {
+                id: t.id,
+                title: t.title.clone(),
+                schedule: t.schedule.clone(),
+                prompt: t.prompt.clone(),
+                status: match t.status {
+                    AutomationTab::Paused => "paused".into(),
+                    AutomationTab::Ended => "ended".into(),
+                    _ => "enabled".into(),
+                },
+            })
+            .collect();
+        let _ = self.store.save_automations(&stored);
+    }
+
     pub fn create_automation_task(&mut self) {
         let idx = self.automation_tasks.len() + 1;
         let ws_name = self
@@ -218,6 +239,8 @@ impl HarnessApp {
                 status: AutomationTab::Enabled,
             },
         );
+        self.save_automations();
+        self.status_toast = Some("Automation task created.".into());
     }
 
     pub fn toggle_automation_task(&mut self, id: Uuid) {
@@ -227,9 +250,84 @@ impl HarnessApp {
                 _ => AutomationTab::Enabled,
             };
         }
+        self.save_automations();
     }
 
     pub fn delete_automation_task(&mut self, id: Uuid) {
         self.automation_tasks.retain(|t| t.id != id);
+        self.save_automations();
+    }
+
+    pub fn run_automation_task(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(prompt) = self
+            .automation_tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.prompt.clone())
+        else {
+            return;
+        };
+        self.create_new_session();
+        self.active_section = ActiveSection::Session;
+        self.composer_text = prompt;
+        self.cursor_pos = self.composer_text.len();
+        self.submit_composer(cx);
+    }
+
+    pub fn add_custom_provider(&mut self) {
+        let idx = self.providers.len() + 1;
+        let id = format!("custom-{}", idx);
+        self.providers.push(ModelProvider {
+            id: id.clone(),
+            kind: ProviderKind::OpenAICompatible,
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            api_key_env: format!("CUSTOM_{}_API_KEY", idx),
+            api_key: None,
+        });
+        let _ = self.store.save_providers(&self.providers);
+        self.start_edit_provider(id);
+        self.status_toast = Some("Added custom OpenAI-compatible provider.".into());
+    }
+
+    pub fn cycle_default_permission(&mut self) {
+        self.settings.default_permission = self.settings.default_permission.next();
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn cycle_language(&mut self) {
+        self.settings.language = if self.settings.language == "English" {
+            "中文".into()
+        } else {
+            "English".into()
+        };
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn cycle_font_size(&mut self) {
+        self.settings.font_size_px = match self.settings.font_size_px {
+            13 => 14,
+            14 => 15,
+            15 => 16,
+            _ => 13,
+        };
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn cycle_work_details(&mut self) {
+        self.settings.work_details = match self.settings.work_details.as_str() {
+            "Compact" => "Standard".into(),
+            "Standard" => "Verbose".into(),
+            _ => "Compact".into(),
+        };
+        let _ = self.store.save_settings(&self.settings);
+    }
+
+    pub fn cycle_collapse_work_details(&mut self) {
+        self.settings.collapse_work_details = match self.settings.collapse_work_details.as_str() {
+            "On completion" => "Never".into(),
+            "Never" => "Always".into(),
+            _ => "On completion".into(),
+        };
+        let _ = self.store.save_settings(&self.settings);
     }
 }

@@ -4,8 +4,8 @@ use crate::state::{HarnessApp, PendingApproval, PendingUserQuestion};
 use chrono::Utc;
 use gpui::{Context, KeyDownEvent, Window};
 use open_harness_core::{
-    ChatCompletionMessage, DshIncomingEvent, LlmClient, Message, MessageRole, Session, StreamEvent,
-    TelemetryStats, TrajectoryStep, parse_markdown_blocks,
+    AgentEvent, ChatCompletionMessage, DshIncomingEvent, Message, MessageRole, Session,
+    TelemetryStats, TrajectoryStep, parse_markdown_blocks, spawn_agent_loop,
 };
 use uuid::Uuid;
 
@@ -289,6 +289,11 @@ impl HarnessApp {
 
         let started = std::time::Instant::now();
         let ctx_window = model_cfg.context_window;
+        let ws_root = self.resolve_workspace_path();
+        let active_mode = self
+            .active_session()
+            .map(|s| s.mode)
+            .unwrap_or(self.settings.default_permission);
         let assistant_msg_id = Uuid::new_v4();
         if let Some(sess) = self.active_session_mut() {
             sess.messages.push(Message {
@@ -306,13 +311,12 @@ impl HarnessApp {
 
         let mut rx = {
             let _guard = rt.enter();
-            let client = LlmClient::new();
-            client.complete_stream(provider_cfg, model_cfg, history)
+            spawn_agent_loop(provider_cfg, model_cfg, history, ws_root, active_mode)
         };
 
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
-                let is_terminal = matches!(ev, StreamEvent::Done(_) | StreamEvent::Error(_));
+                let is_terminal = matches!(ev, AgentEvent::FinalAnswer(_) | AgentEvent::Error(_));
                 let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
 
                 let _ = this.update(cx, |app, cx| {
@@ -320,15 +324,32 @@ impl HarnessApp {
                         && let Some(sess) = ws.sessions.iter_mut().find(|s| s.id == target_sess)
                     {
                         match ev {
-                            StreamEvent::Delta(chunk) => {
-                                if let Some(msg) =
-                                    sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
-                                {
-                                    msg.raw_markdown.push_str(&chunk);
-                                    msg.blocks = parse_markdown_blocks(&msg.raw_markdown);
-                                }
+                            AgentEvent::ToolExecuted {
+                                tool_name,
+                                args_json,
+                                result,
+                                duration_ms,
+                            } => {
+                                let idx = sess.trajectory.len() + 1;
+                                let turn = sess.telemetry.turns.max(1);
+                                let preview: String = result.chars().take(120).collect();
+                                sess.trajectory.push(TrajectoryStep {
+                                    step_index: idx,
+                                    kind: "TOOL".into(),
+                                    turn,
+                                    tool_name: tool_name.clone(),
+                                    summary: format!("{} → {}", args_json, preview),
+                                    payload_json: args_json,
+                                    result_preview: result,
+                                    schema_desc: format!("Built-in Rust tool `{}`", tool_name),
+                                    started_at: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    status: "Completed".into(),
+                                    duration_ms,
+                                    tokens: 0,
+                                });
+                                sess.telemetry.steps += 1;
                             }
-                            StreamEvent::Done(res) => {
+                            AgentEvent::FinalAnswer(res) => {
                                 app.is_generating = false;
                                 if let Some(msg) =
                                     sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
@@ -357,7 +378,7 @@ impl HarnessApp {
                                     })
                                     .to_string(),
                                     result_preview: res.content,
-                                    schema_desc: "Streaming LLM response".into(),
+                                    schema_desc: "Native Agent Loop response".into(),
                                     started_at: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                                     status: "Completed".into(),
                                     duration_ms: elapsed_ms,
@@ -373,7 +394,7 @@ impl HarnessApp {
                                     ctx_window,
                                 );
                             }
-                            StreamEvent::Error(err) => {
+                            AgentEvent::Error(err) => {
                                 app.is_generating = false;
                                 if let Some(msg) =
                                     sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)

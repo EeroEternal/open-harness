@@ -184,6 +184,24 @@ pub fn render_section_view(
                                         .child(
                                             div()
                                                 .id(gpui::SharedString::from(format!(
+                                                    "arun-{}",
+                                                    tid
+                                                )))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(theme.accent_blue)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(gpui::white())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_automation_task(tid, cx);
+                                                }))
+                                                .child("Run"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(gpui::SharedString::from(format!(
                                                     "atog-{}",
                                                     tid
                                                 )))

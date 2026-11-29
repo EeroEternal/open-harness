@@ -8,13 +8,13 @@ use crate::trajectory::InspectorTab;
 use chrono::Utc;
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, IntoElement, ParentElement, Render,
-    ScrollHandle, Styled, Window, deferred, div, prelude::*,
+    ScrollHandle, Styled, Window, deferred, div, prelude::*, px,
 };
 use open_harness_core::dsh_rpc::{ApprovalRequestParams, UserQuestionRequest};
 use open_harness_core::model::default_models;
 use open_harness_core::{
-    AccessMode, DshRpcClient, HarnessStore, ModelConfig, ModelProvider, SearchIndex, Session,
-    SessionTab, TelemetryStats, Workspace, discover_dsh_binary,
+    AccessMode, AppSettings, DshRpcClient, HarnessStore, ModelConfig, ModelProvider, SearchIndex,
+    Session, SessionTab, TelemetryStats, Workspace, discover_dsh_binary,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -135,6 +135,11 @@ pub struct HarnessApp {
     pub session_goal: Option<String>,
     pub status_toast: Option<String>,
     pub trajectory_query: String,
+    pub traj_sort_duration: bool,
+    pub traj_show_turns: bool,
+    pub traj_show_calls: bool,
+    pub traj_show_subcalls: bool,
+    pub settings: AppSettings,
     pub automation_tab: AutomationTab,
     pub automation_tasks: Vec<AutomationTask>,
 }
@@ -147,6 +152,22 @@ impl HarnessApp {
         let store = HarnessStore::new(&data_dir);
         let workspaces = store.load_or_seed().unwrap_or_default();
         let providers = store.load_providers();
+        let settings = store.load_settings();
+        let automation_tasks: Vec<AutomationTask> = store
+            .load_automations()
+            .into_iter()
+            .map(|t| AutomationTask {
+                id: t.id,
+                title: t.title,
+                schedule: t.schedule,
+                prompt: t.prompt,
+                status: match t.status.as_str() {
+                    "paused" => AutomationTab::Paused,
+                    "ended" => AutomationTab::Ended,
+                    _ => AutomationTab::Enabled,
+                },
+            })
+            .collect();
         let mut search_index = SearchIndex::open(data_dir.join("index.db")).ok();
         let session_drafts = if let Some(idx) = search_index.as_mut() {
             let _ = idx.reindex_workspaces(&workspaces);
@@ -231,8 +252,13 @@ impl HarnessApp {
             session_goal: None,
             status_toast: None,
             trajectory_query: String::new(),
+            traj_sort_duration: false,
+            traj_show_turns: true,
+            traj_show_calls: true,
+            traj_show_subcalls: true,
+            settings,
             automation_tab: AutomationTab::Enabled,
-            automation_tasks: vec![],
+            automation_tasks,
         };
 
         // Blinking input cursor (530ms interval)
@@ -781,6 +807,38 @@ impl Render for HarnessApp {
             .when_some(settings_tab, |root, tab| {
                 root.child(
                     deferred(render_settings_modal(self, tab, &theme, cx)).with_priority(100),
+                )
+            })
+            .when_some(self.status_toast.clone(), |root, msg| {
+                root.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top(px(12.0))
+                            .right(px(20.0))
+                            .px_3p5()
+                            .py_2()
+                            .rounded_xl()
+                            .bg(theme.badge_bg)
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(gpui::white())
+                            .child(msg)
+                            .child(
+                                div()
+                                    .id("dismiss-toast-btn")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.status_toast = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .with_priority(120),
                 )
             })
     }
