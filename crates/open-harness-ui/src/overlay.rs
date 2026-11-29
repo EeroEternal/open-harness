@@ -34,6 +34,8 @@ pub enum ActiveOverlay {
     UserMenu,
     WorkspaceFilter,
     WorkspaceContext(Uuid),
+    NewSessionWorkspaceMenu,
+    SessionModeMenu,
     Settings(SettingsTab),
 }
 

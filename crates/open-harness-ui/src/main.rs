@@ -4,6 +4,7 @@ mod chat_view;
 mod composer;
 mod features;
 mod icons;
+mod new_session;
 mod overlay;
 mod right_panel;
 mod sections;

@@ -440,10 +440,75 @@ impl HarnessApp {
         }
     }
 
+    pub fn move_empty_session_to_workspace(&mut self, target_ws_id: Uuid) {
+        self.overlay.close();
+        if target_ws_id == self.active_workspace_id {
+            return;
+        }
+        let current_is_empty = self
+            .active_session()
+            .map(|s| s.messages.is_empty())
+            .unwrap_or(false);
+        let old_ws_id = self.active_workspace_id;
+        let old_sess_id = self.active_session_id;
+        let old_ws_has_other = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == old_ws_id)
+            .map(|w| w.sessions.len() > 1)
+            .unwrap_or(false);
+
+        self.right_panel_subdir.clear();
+
+        if current_is_empty && old_ws_has_other {
+            let mut moved = None;
+            if let Some(old_ws) = self.workspaces.iter_mut().find(|w| w.id == old_ws_id)
+                && let Some(pos) = old_ws.sessions.iter().position(|s| s.id == old_sess_id)
+            {
+                let mut sess = old_ws.sessions.remove(pos);
+                sess.workspace_id = target_ws_id;
+                moved = Some(sess);
+            }
+            if let Some(sess) = moved
+                && let Some(target_ws) = self.workspaces.iter_mut().find(|w| w.id == target_ws_id)
+            {
+                target_ws.expanded = true;
+                target_ws.sessions.insert(0, sess);
+                self.active_workspace_id = target_ws_id;
+                self.active_session_id = old_sess_id;
+                self.persist_workspaces();
+                return;
+            }
+        }
+
+        if let Some(existing_empty_id) = self
+            .workspaces
+            .iter()
+            .find(|w| w.id == target_ws_id)
+            .and_then(|w| w.sessions.first())
+            .filter(|s| s.messages.is_empty())
+            .map(|s| s.id)
+        {
+            self.select_session(target_ws_id, existing_empty_id);
+        } else {
+            self.create_session_in_workspace(target_ws_id);
+        }
+    }
+
     pub fn add_workspace(&mut self, name: String, root_path: String) {
+        if let Some(existing_id) = self
+            .workspaces
+            .iter()
+            .find(|w| w.root_path == root_path)
+            .map(|w| w.id)
+        {
+            self.move_empty_session_to_workspace(existing_id);
+            return;
+        }
         let ws_id = Uuid::new_v4();
         let sess_id = Uuid::new_v4();
         self.switch_draft(sess_id);
+        self.right_panel_subdir.clear();
         let ws = Workspace {
             id: ws_id,
             name,

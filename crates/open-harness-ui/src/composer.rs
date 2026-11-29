@@ -194,11 +194,13 @@ pub fn render_composer(
                                                 gpui::rgba(0x00000000)
                                             }),
                                     )
-                                    .child(
-                                        div().text_color(theme.text_muted).child(
-                                            "Message or run a task, / commands, @ files or sessions",
-                                        ),
-                                    )
+                                    .child(div().text_color(theme.text_muted).child(
+                                        if session.messages.is_empty() {
+                                            "Describe what you want to build, / commands, @ files or sessions"
+                                        } else {
+                                            "Message or run a task, / commands, @ files or sessions"
+                                        },
+                                    ))
                                 })
                                 .when(!app.composer_text.is_empty(), |d| {
                                     d.when(!before_cursor.is_empty(), |row| {
@@ -370,56 +372,58 @@ pub fn render_composer(
                                 ),
                         ),
                 )
-                // Bottom Telemetry Bar (official gauge & database SVGs + context ring)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_4()
-                        .text_xs()
-                        .text_color(theme.text_muted)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(dsh_icon("gauge-outline", 13.0, theme.text_muted))
-                                .child(format!(
-                                    "{} turns {} steps · {:.0} tok/s",
-                                    telemetry.turns, telemetry.steps, telemetry.tokens_per_sec
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(dsh_icon("database-outline", 13.0, theme.text_muted))
-                                .child(format!(
-                                    "{} · Cache hit {}%",
-                                    telemetry.total_tokens_label, telemetry.cache_hit_percent
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .size(px(12.0))
-                                        .rounded_full()
-                                        .border_2()
-                                        .border_color(if telemetry.context_used_percent > 0 {
-                                            theme.accent_blue
-                                        } else {
-                                            theme.border_strong
-                                        }),
-                                )
-                                .child(format!("{}%", telemetry.context_used_percent)),
-                        ),
-                )
+                // Bottom Telemetry Bar (shown once conversation has started)
+                .when(!session.messages.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_4()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(dsh_icon("gauge-outline", 13.0, theme.text_muted))
+                                    .child(format!(
+                                        "{} turns {} steps · {:.0} tok/s",
+                                        telemetry.turns, telemetry.steps, telemetry.tokens_per_sec
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(dsh_icon("database-outline", 13.0, theme.text_muted))
+                                    .child(format!(
+                                        "{} · Cache hit {}%",
+                                        telemetry.total_tokens_label, telemetry.cache_hit_percent
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .size(px(12.0))
+                                            .rounded_full()
+                                            .border_2()
+                                            .border_color(if telemetry.context_used_percent > 0 {
+                                                theme.accent_blue
+                                            } else {
+                                                theme.border_strong
+                                            }),
+                                    )
+                                    .child(format!("{}%", telemetry.context_used_percent)),
+                            ),
+                    )
+                })
                 // DEFERRED FLOATING POPOVERS (ALWAYS ON TOP, ZERO OCCLUSION!)
                 // 1:1 Add & Commands Menu (matches user's screenshot)
                 .when(attach_open, |col| {

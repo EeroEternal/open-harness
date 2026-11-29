@@ -1,5 +1,6 @@
 use crate::composer::render_composer;
 use crate::icons::{dots_icon, dsh_icon, right_panel_icon, sidebar_icon};
+use crate::new_session::render_new_session_view;
 use crate::overlay::ActiveOverlay;
 use crate::sections::render_section_view;
 use crate::state::{ActiveSection, HarnessApp};
@@ -162,61 +163,59 @@ pub fn render_main_pane(
                         ))
                         .child(div().text_xs().text_color(theme.text_muted).pb_2().child("⋯")),
                 )
-                // Main Body: Chat (centered 820px) OR Trajectory (full-width split timeline + inspector)
-                .when(app.active_tab == SessionTab::Chat, |pane| {
-                    let mut rendered = Vec::with_capacity(session.messages.len());
-                    for m in &session.messages {
-                        rendered.push(render_message(app, m, theme, cx));
-                    }
-                    pane.child(
-                        div()
-                            .id("chat-scroll-area")
-                            .track_scroll(&app.chat_scroll_handle)
-                            .flex_1()
-                            .min_w_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .px_6()
-                            .py_4()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .max_w(px(820.0))
-                                    .mx_auto()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_6()
-                                    .when(session.messages.is_empty(), |empty| {
-                                        empty.child(
-                                            div()
-                                                .py_12()
-                                                .text_sm()
-                                                .text_color(theme.text_muted)
-                                                .child("Start a conversation or run a task with any configured model."),
-                                        )
-                                    })
-                                    .children(rendered)
-                                    .when(app.is_generating, |col| {
-                                        col.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .py_2()
-                                                .text_xs()
-                                                .text_color(theme.text_muted)
-                                                .child(dsh_icon(
-                                                    "loading-outline",
-                                                    14.0,
-                                                    theme.accent_blue,
-                                                ))
-                                                .child("Generating response..."),
-                                        )
-                                    }),
-                            ),
-                    )
-                })
+                // Main Body: New Session centered landing OR Chat stream OR Trajectory
+                .when(
+                    app.active_tab == SessionTab::Chat && session.messages.is_empty(),
+                    |pane| pane.child(render_new_session_view(app, session, theme, cx)),
+                )
+                .when(
+                    app.active_tab == SessionTab::Chat && !session.messages.is_empty(),
+                    |pane| {
+                        let mut rendered = Vec::with_capacity(session.messages.len());
+                        for m in &session.messages {
+                            rendered.push(render_message(app, m, theme, cx));
+                        }
+                        pane.child(
+                            div()
+                                .id("chat-scroll-area")
+                                .track_scroll(&app.chat_scroll_handle)
+                                .flex_1()
+                                .min_w_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .px_6()
+                                .py_4()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(px(820.0))
+                                        .mx_auto()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_6()
+                                        .children(rendered)
+                                        .when(app.is_generating, |col| {
+                                            col.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .py_2()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .child(dsh_icon(
+                                                        "loading-outline",
+                                                        14.0,
+                                                        theme.accent_blue,
+                                                    ))
+                                                    .child("Generating response..."),
+                                            )
+                                        }),
+                                ),
+                        )
+                    },
+                )
                 .when(app.active_tab == SessionTab::Trajectory, |pane| {
                     pane.child(
                         div()
@@ -294,8 +293,11 @@ pub fn render_main_pane(
                             ),
                     )
                 })
-                // Bottom Composer & Telemetry
-                .child(render_composer(app, session, theme, cx))
+                // Bottom Composer & Telemetry (hidden when empty New Session renders it centered)
+                .when(
+                    !(app.active_tab == SessionTab::Chat && session.messages.is_empty()),
+                    |pane| pane.child(render_composer(app, session, theme, cx)),
+                )
                 // Session Header More Menu Popover
                 .when(app.overlay == ActiveOverlay::SessionMenu, |pane| {
                     pane.child(
