@@ -1,131 +1,25 @@
 use crate::overlay::{ActiveOverlay, InputFocus};
 use crate::settings_modal::SettingsTab;
-use crate::state::{HarnessApp, PendingApproval, PendingUserQuestion};
+use crate::state::{HarnessApp, PendingApproval};
 use chrono::Utc;
 use gpui::{Context, KeyDownEvent, Window};
 use open_harness_core::{
-    AgentEvent, ChatCompletionMessage, DshIncomingEvent, Message, MessageRole, Session,
+    AgentEvent, ApprovalDecision, ChatCompletionMessage, Message, MessageRole, Session,
     TelemetryStats, TrajectoryStep, parse_markdown_blocks, spawn_agent_loop,
 };
 use uuid::Uuid;
 
 impl HarnessApp {
-    pub fn handle_dsh_event(&mut self, event: DshIncomingEvent) {
-        match event {
-            DshIncomingEvent::SessionStatus { status, .. } => {
-                self.dsh_status = format!("dsh ({})", status);
-            }
-            DshIncomingEvent::SessionEvent { event, .. } => {
-                if let Some(tool_name) = event.get("toolName").and_then(|v| v.as_str())
-                    && let Some(sess) = self.active_session_mut() {
-                        let idx = sess.trajectory.len() + 1;
-                        let turn = sess.telemetry.turns.max(1);
-                        sess.trajectory.push(TrajectoryStep {
-                            step_index: idx,
-                            kind: "TOOL".into(),
-                            turn,
-                            tool_name: tool_name.to_string(),
-                            summary: event
-                                .get("summary")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool execution")
-                                .to_string(),
-                            payload_json: serde_json::to_string_pretty(&event).unwrap_or_default(),
-                            result_preview: event
-                                .get("result")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("Completed")
-                                .to_string(),
-                            schema_desc: format!("dsh tool `{}`", tool_name),
-                            started_at: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                            status: "Completed".into(),
-                            duration_ms: event
-                                .get("durationMs")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0),
-                            tokens: event.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                        });
-                        sess.telemetry.steps += 1;
-                    }
-            }
-            DshIncomingEvent::QueryCompleted { final_response, .. } => {
-                if !final_response.is_empty() {
-                    if let Some(sess) = self.active_session_mut() {
-                        let est_tok = ((final_response.len() / 3) as u64).max(120);
-                        sess.messages.push(Message {
-                            id: Uuid::new_v4(),
-                            role: MessageRole::Assistant,
-                            blocks: parse_markdown_blocks(&final_response),
-                            raw_markdown: final_response.clone(),
-                            usage_tokens: Some(est_tok),
-                            elapsed_label: Some("00:02".into()),
-                            created_at: Utc::now(),
-                        });
-                        sess.updated_at = Utc::now();
-                        sess.relative_time = "now".into();
-                        let idx = sess.trajectory.len() + 1;
-                        let turn = sess.telemetry.turns.max(1);
-                        sess.trajectory.push(TrajectoryStep {
-                            step_index: idx,
-                            kind: "ASSISTANT".into(),
-                            turn,
-                            tool_name: "assistant".into(),
-                            summary: final_response.chars().take(120).collect(),
-                            payload_json: "{}".into(),
-                            result_preview: final_response,
-                            schema_desc: "Assistant response".into(),
-                            started_at: Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-                            status: "Completed".into(),
-                            duration_ms: 820,
-                            tokens: est_tok,
-                        });
-                        update_telemetry_exact(sess, 0, est_tok, est_tok, 0, 820, 128_000);
-                    }
-                    let _ = self.store.save(&self.workspaces);
-                }
-            }
-            DshIncomingEvent::ApprovalRequest { rpc_id, params } => {
-                self.pending_approval = Some(PendingApproval { rpc_id, params });
-            }
-            DshIncomingEvent::UserQuestionRequest { rpc_id, params } => {
-                self.pending_question = Some(PendingUserQuestion { rpc_id, params });
-            }
-            DshIncomingEvent::UserQuestionCancelled { .. } => {
-                self.pending_question = None;
-            }
-            DshIncomingEvent::Exited(_) => {
-                self.dsh_client = None;
-                self.dsh_status = "Direct LLM".into();
-            }
-            _ => {}
-        }
-    }
-
-    pub fn resolve_approval(&mut self, outcome: &'static str, cx: &mut Context<Self>) {
+    pub fn resolve_approval(&mut self, decision: ApprovalDecision, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_approval.take() else {
             return;
         };
-        if let Some(client) = self.dsh_client.clone() {
-            self.runtime.spawn(async move {
-                let _ = client.respond_approval(pending.rpc_id, outcome).await;
-            });
-        }
-        cx.notify();
-    }
-
-    pub fn resolve_question(&mut self, answer: Option<String>, cx: &mut Context<Self>) {
-        let Some(pending) = self.pending_question.take() else {
-            return;
-        };
-        if let Some(client) = self.dsh_client.clone() {
-            let payload = match answer {
-                Some(ans) => serde_json::json!({ "answers": { "0": ans } }),
-                None => serde_json::json!({ "cancelled": true }),
-            };
-            self.runtime.spawn(async move {
-                let _ = client.respond_user_question(pending.rpc_id, payload).await;
-            });
-        }
+        let rt = self.runtime.clone();
+        rt.spawn(async move {
+            if let Some(tx) = pending.responder.lock().await.take() {
+                let _ = tx.send(decision);
+            }
+        });
         cx.notify();
     }
 
@@ -276,16 +170,6 @@ impl HarnessApp {
         let target_ws = self.active_workspace_id;
         let target_sess = self.active_session_id;
         let rt = self.runtime.clone();
-        let dsh = self.dsh_client.clone();
-        cx.notify();
-
-        if let Some(dsh_client) = dsh {
-            let sid = target_sess.to_string();
-            rt.spawn(async move {
-                let _ = dsh_client.query(&sid, &prompt).await;
-            });
-            return;
-        }
 
         let started = std::time::Instant::now();
         let ctx_window = model_cfg.context_window;
@@ -307,6 +191,7 @@ impl HarnessApp {
             });
         }
         self.is_generating = true;
+        self.runtime_status = "Rust Agent (running)".into();
         cx.notify();
 
         let mut rx = {
@@ -320,10 +205,26 @@ impl HarnessApp {
                 let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
 
                 let _ = this.update(cx, |app, cx| {
+                    if let AgentEvent::ApprovalRequired {
+                        tool_name,
+                        reason,
+                        responder,
+                    } = ev
+                    {
+                        app.pending_approval = Some(PendingApproval {
+                            tool_name,
+                            reason,
+                            responder,
+                        });
+                        cx.notify();
+                        return;
+                    }
+
                     if let Some(ws) = app.workspaces.iter_mut().find(|w| w.id == target_ws)
                         && let Some(sess) = ws.sessions.iter_mut().find(|s| s.id == target_sess)
                     {
                         match ev {
+                            AgentEvent::ApprovalRequired { .. } => {}
                             AgentEvent::ToolExecuted {
                                 tool_name,
                                 args_json,
@@ -351,6 +252,7 @@ impl HarnessApp {
                             }
                             AgentEvent::FinalAnswer(res) => {
                                 app.is_generating = false;
+                                app.runtime_status = "Rust Agent".into();
                                 if let Some(msg) =
                                     sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
                                 {
@@ -396,6 +298,7 @@ impl HarnessApp {
                             }
                             AgentEvent::Error(err) => {
                                 app.is_generating = false;
+                                app.runtime_status = "Rust Agent".into();
                                 if let Some(msg) =
                                     sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
                                 {

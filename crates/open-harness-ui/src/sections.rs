@@ -251,20 +251,20 @@ pub fn render_section_view(
     let cards: Vec<(&str, String)> = match app.active_section {
         ActiveSection::Plugins => vec![
             (
-                "dsh-sdk-jsonrpc-server",
-                format!("Runtime bridge: {}", app.dsh_status),
+                "rust-agent-loop",
+                format!("Pure-Rust native agent runtime: {}", app.runtime_status),
             ),
             (
-                "mcp",
-                "Model Context Protocol stdio/SSE tool bridge (managed by dsh)".into(),
+                "workspace-tools",
+                "Built-in list_dir, read_file, write_file, edit_file, grep_search, run_bash with workspace confinement".into(),
             ),
             (
-                "lsp",
-                "Language Server Protocol diagnostics & symbol lookup".into(),
+                "sqlite-fts5",
+                "Local SQLite WAL full-text session search & persistent drafts".into(),
             ),
             (
-                "sandbox",
-                "macOS Seatbelt / Linux bwrap & Landlock process isolation".into(),
+                "gpui-renderer",
+                "Zero-Node, zero-Electron GPU-accelerated cross-platform UI".into(),
             ),
         ],
         ActiveSection::Settings => app

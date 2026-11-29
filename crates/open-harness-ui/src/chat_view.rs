@@ -8,7 +8,9 @@ use crate::trajectory::render_trajectory;
 use gpui::{
     Context, IntoElement, MouseButton, ParentElement, Styled, deferred, div, prelude::*, px,
 };
-use open_harness_core::{ContentBlock, Message, MessageRole, Session, SessionTab};
+use open_harness_core::{
+    ApprovalDecision, ContentBlock, Message, MessageRole, Session, SessionTab,
+};
 
 pub fn render_main_pane(
     app: &HarnessApp,
@@ -74,7 +76,11 @@ pub fn render_main_pane(
                                 div()
                                     .text_xs()
                                     .text_color(theme.text_muted)
-                                    .child(format!("☁ {} · {}", session.mode.label(), app.dsh_status)),
+                                    .child(format!(
+                                    "☁ {} · {}",
+                                    session.mode.label(),
+                                    app.runtime_status
+                                )),
                             )
                         }),
                 )
@@ -220,7 +226,7 @@ pub fn render_main_pane(
                             .child(render_trajectory(app, &session.trajectory, theme, cx)),
                     )
                 })
-                // Pending dsh Approval Banner
+                // Pending Rust Agent Approval Banner
                 .when_some(app.pending_approval.clone(), |pane, pending| {
                     pane.child(
                         div()
@@ -242,14 +248,8 @@ pub fn render_main_pane(
                                     .text_xs()
                                     .text_color(theme.text_primary)
                                     .child(format!(
-                                        "Approval required for `{}`{}",
-                                        pending.params.tool_name,
-                                        pending
-                                            .params
-                                            .reason
-                                            .as_deref()
-                                            .map(|r| format!(": {}", r))
-                                            .unwrap_or_default()
+                                        "Approval required for `{}`: {}",
+                                        pending.tool_name, pending.reason
                                     )),
                             )
                             .child(
@@ -268,7 +268,10 @@ pub fn render_main_pane(
                                             .text_color(gpui::white())
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.resolve_approval("allowed-once", cx);
+                                                this.resolve_approval(
+                                                    ApprovalDecision::AllowOnce,
+                                                    cx,
+                                                );
                                             }))
                                             .child("Allow Once"),
                                     )
@@ -284,83 +287,9 @@ pub fn render_main_pane(
                                             .text_color(theme.text_secondary)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.resolve_approval("rejected", cx);
+                                                this.resolve_approval(ApprovalDecision::Reject, cx);
                                             }))
                                             .child("Reject"),
-                                    ),
-                            ),
-                    )
-                })
-                // Pending dsh User Question Banner
-                .when_some(app.pending_question.clone(), |pane, pq| {
-                    let q_text = pq
-                        .params
-                        .questions
-                        .first()
-                        .map(|q| q.question.clone())
-                        .unwrap_or_else(|| "Input requested by agent".into());
-                    let options = pq
-                        .params
-                        .questions
-                        .first()
-                        .map(|q| q.options.clone())
-                        .unwrap_or_default();
-
-                    pane.child(
-                        div()
-                            .mx_6()
-                            .mb_2()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(theme.table_header_bg)
-                            .border_1()
-                            .border_color(theme.accent_blue)
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(q_text),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .children(options.into_iter().enumerate().map(|(i, opt)| {
-                                        let ans = opt.clone();
-                                        div()
-                                            .id(gpui::SharedString::from(format!("q-opt-{}", i)))
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(theme.card_bg)
-                                            .border_1()
-                                            .border_color(theme.border_strong)
-                                            .text_xs()
-                                            .text_color(theme.text_primary)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.resolve_question(Some(ans.clone()), cx);
-                                            }))
-                                            .child(opt)
-                                    }))
-                                    .child(
-                                        div()
-                                            .id("q-cancel-btn")
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_md()
-                                            .text_xs()
-                                            .text_color(theme.text_muted)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.resolve_question(None, cx);
-                                            }))
-                                            .child("Dismiss"),
                                     ),
                             ),
                     )

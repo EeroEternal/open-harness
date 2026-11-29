@@ -10,14 +10,14 @@ use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, IntoElement, ParentElement, Render,
     ScrollHandle, Styled, Window, deferred, div, prelude::*, px,
 };
-use open_harness_core::dsh_rpc::{ApprovalRequestParams, UserQuestionRequest};
 use open_harness_core::model::default_models;
 use open_harness_core::{
-    AccessMode, AppSettings, DshRpcClient, HarnessStore, ModelConfig, ModelProvider, SearchIndex,
-    Session, SessionTab, TelemetryStats, Workspace, discover_dsh_binary,
+    AccessMode, AppSettings, ApprovalDecision, HarnessStore, ModelConfig, ModelProvider,
+    SearchIndex, Session, SessionTab, TelemetryStats, Workspace,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,14 +73,9 @@ pub enum ArchiveFilter {
 
 #[derive(Clone)]
 pub struct PendingApproval {
-    pub rpc_id: serde_json::Value,
-    pub params: ApprovalRequestParams,
-}
-
-#[derive(Clone)]
-pub struct PendingUserQuestion {
-    pub rpc_id: serde_json::Value,
-    pub params: UserQuestionRequest,
+    pub tool_name: String,
+    pub reason: String,
+    pub responder: Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>,
 }
 
 pub struct HarnessApp {
@@ -112,10 +107,8 @@ pub struct HarnessApp {
     pub chat_scroll_handle: ScrollHandle,
     pub theme: HarnessTheme,
     pub runtime: Arc<tokio::runtime::Runtime>,
-    pub dsh_client: Option<Arc<DshRpcClient>>,
-    pub dsh_status: String,
+    pub runtime_status: String,
     pub pending_approval: Option<PendingApproval>,
-    pub pending_question: Option<PendingUserQuestion>,
     pub feedback: HashMap<Uuid, i8>,
     pub copied_msg_id: Option<Uuid>,
     pub cursor_visible: bool,
@@ -224,15 +217,9 @@ impl HarnessApp {
             focus_handle: cx.focus_handle(),
             chat_scroll_handle: ScrollHandle::new(),
             theme: HarnessTheme::light(),
-            runtime: runtime.clone(),
-            dsh_client: None,
-            dsh_status: if discover_dsh_binary().is_some() {
-                "dsh connecting...".into()
-            } else {
-                "Direct LLM".into()
-            },
+            runtime,
+            runtime_status: "Rust Agent".into(),
             pending_approval: None,
-            pending_question: None,
             feedback: HashMap::new(),
             copied_msg_id: None,
             cursor_visible: true,
@@ -277,40 +264,6 @@ impl HarnessApp {
             }
         })
         .detach();
-
-        if let Some(dsh_bin) = discover_dsh_binary() {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| ".".into());
-            cx.spawn(async move |this, cx| {
-                let spawned = runtime
-                    .spawn(async move {
-                        DshRpcClient::spawn(&dsh_bin, &cwd, "deepseek", "deepseek-chat").await
-                    })
-                    .await;
-                if let Ok(Ok((client, mut rx))) = spawned {
-                    let client = Arc::new(client);
-                    let _ = this.update(cx, |app, cx| {
-                        app.dsh_client = Some(client.clone());
-                        app.dsh_status = "dsh runtime".into();
-                        cx.notify();
-                    });
-
-                    while let Some(ev) = rx.recv().await {
-                        let _ = this.update(cx, |app, cx| {
-                            app.handle_dsh_event(ev);
-                            cx.notify();
-                        });
-                    }
-                } else {
-                    let _ = this.update(cx, |app, cx| {
-                        app.dsh_status = "Direct LLM".into();
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
 
         app
     }
@@ -453,15 +406,6 @@ impl HarnessApp {
         self.active_session_id = sess_id;
         self.active_section = ActiveSection::Session;
         self.overlay.close();
-
-        if let Some(client) = self.dsh_client.clone()
-            && let Some(ws) = self.workspaces.iter().find(|w| w.id == ws_id) {
-                let path = ws.root_path.clone();
-                let sid = sess_id.to_string();
-                self.runtime.spawn(async move {
-                    let _ = client.set_working_directory(&sid, &path).await;
-                });
-            }
     }
 
     pub fn create_new_session(&mut self) {
@@ -644,18 +588,6 @@ impl HarnessApp {
             sess.mode = mode;
         }
         let _ = self.store.save(&self.workspaces);
-
-        if let Some(client) = self.dsh_client.clone() {
-            let sid = self.active_session_id.to_string();
-            let preset = match mode {
-                AccessMode::ReadOnly => "read-only",
-                AccessMode::Standard => "standard",
-                AccessMode::FullAccess => "full-access",
-            };
-            self.runtime.spawn(async move {
-                let _ = client.resume_session(&sid, preset).await;
-            });
-        }
     }
 
     pub fn open_settings(&mut self, tab: SettingsTab) {

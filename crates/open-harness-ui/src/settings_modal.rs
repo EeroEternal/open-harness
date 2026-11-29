@@ -723,10 +723,10 @@ fn render_models_tab(
 
 fn render_plugins_tab(app: &HarnessApp, theme: &HarnessTheme) -> impl IntoElement {
     let items = [
-        ("dsh-sdk-jsonrpc-server", format!("Status: {}", app.dsh_status)),
-        ("mcp", "Model Context Protocol bridge".into()),
-        ("lsp", "Language Server Protocol integration".into()),
-        ("sandbox", "macOS Seatbelt / Linux bwrap isolation".into()),
+        ("rust-agent-loop", format!("Status: {}", app.runtime_status)),
+        ("workspace-tools", "Pure-Rust list_dir, read_file, write_file, edit_file, grep_search, run_bash".into()),
+        ("sqlite-fts5", "Local full-text search & crash-safe draft persistence".into()),
+        ("gpui-renderer", "Native Metal / Vulkan / DirectX GPU desktop UI".into()),
     ];
     div()
         .flex()

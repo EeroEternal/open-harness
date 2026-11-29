@@ -589,10 +589,10 @@ fn render_browser_view(theme: &HarnessTheme) -> impl IntoElement {
 
 fn render_more_tools_view(app: &HarnessApp, theme: &HarnessTheme) -> impl IntoElement {
     let tools = [
-        ("dsh Runtime", app.dsh_status.clone()),
-        ("Workspace Files", "Read & preview files in active workspace".into()),
+        ("Rust Agent Runtime", app.runtime_status.clone()),
+        ("Workspace Tools", "list_dir, read_file, write_file, edit_file, grep_search, run_bash".into()),
         ("SQLite FTS5", "Full-text search across all session transcripts".into()),
-        ("MCP Bridge", "Connect external MCP servers via dsh".into()),
+        ("Approval Policy", "Read Only / Workspace Write / Full access enforcement".into()),
     ];
     div()
         .flex_1()
