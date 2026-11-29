@@ -1,10 +1,11 @@
 use crate::model::{ModelConfig, ModelProvider, ProviderKind};
 use crate::session::AccessMode;
 use crate::stream::{ChatCompletionMessage, CompletionResult};
+use crate::tools::{ExecutionMode, builtin_tool_schemas, execute_tool_async};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
@@ -93,292 +94,120 @@ struct AgentPromptDetails {
     cached_tokens: u64,
 }
 
-pub fn builtin_tool_schemas() -> Value {
-    json!([
-        {
-            "type": "function",
-            "function": {
-                "name": "list_dir",
-                "description": "List files and subdirectories in a workspace directory.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string", "description": "Relative path inside workspace (empty for root)." }
-                    }
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read a UTF-8 text file inside the workspace with line numbers.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": { "type": "string", "description": "Path relative to workspace root." },
-                        "offset": { "type": "integer", "description": "1-based start line (default 1)." },
-                        "limit": { "type": "integer", "description": "Max lines to return (default 150)." }
-                    },
-                    "required": ["file_path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Create or overwrite a UTF-8 file inside the workspace.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": { "type": "string", "description": "Path relative to workspace root." },
-                        "content": { "type": "string", "description": "Full file content to write." }
-                    },
-                    "required": ["file_path", "content"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "edit_file",
-                "description": "Replace an exact target string in an existing workspace file.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "file_path": { "type": "string", "description": "Path relative to workspace root." },
-                        "target": { "type": "string", "description": "Exact existing text to replace." },
-                        "replacement": { "type": "string", "description": "Replacement text." }
-                    },
-                    "required": ["file_path", "target", "replacement"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "grep_search",
-                "description": "Search for a text substring across workspace files.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Substring to search for." }
-                    },
-                    "required": ["query"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "run_bash",
-                "description": "Execute a shell command in the workspace root (denied in Read Only mode; asks approval in Workspace Write mode).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute." }
-                    },
-                    "required": ["command"]
-                }
-            }
-        }
-    ])
-}
-
-/// Resolves a relative path safely inside `workspace_root` (rejects `..` traversal).
-fn safe_workspace_path(workspace_root: &Path, rel: &str) -> Result<PathBuf, String> {
-    let p = Path::new(rel);
-    if p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!("Path `{}` escapes workspace boundary.", rel));
+fn system_prompt_for(workspace_root: &std::path::Path, mode: AccessMode, exec_mode: ExecutionMode) -> String {
+    let base = format!(
+        "You are Open Harness, a pure-Rust coding agent working in `{}` (access: {}, execution: {}).",
+        workspace_root.display(),
+        mode.label(),
+        exec_mode.label()
+    );
+    match exec_mode {
+        ExecutionMode::Standard => format!(
+            "{base} Use workspace tools when reading, editing, searching, or running commands, then answer concisely in Markdown."
+        ),
+        ExecutionMode::Plan => format!(
+            "{base} You are in Plan mode (read-only). Inspect the codebase using read-only tools and output a clear, actionable step-by-step plan without modifying files."
+        ),
+        ExecutionMode::AgentTeamwork => format!(
+            "{base} You are the coordinator in Agent Teamwork mode. For complex tasks, delegate focused research, code review, or verification subtasks via `run_subagent`, then synthesize the results concisely in Markdown."
+        ),
     }
-    Ok(workspace_root.join(p))
 }
 
-/// Executes one pure-Rust workspace tool with access-mode enforcement.
-pub fn execute_tool(
-    tool_name: &str,
-    args_json: &str,
-    workspace_root: &Path,
-    mode: AccessMode,
+/// Runs an isolated specialist sub-agent (no nested `run_subagent`, read-only inspection)
+/// and returns its final concise summary to the parent coordinator.
+async fn run_subagent_loop(
+    http: &reqwest::Client,
+    url: &str,
+    api_key: &str,
+    model_name: &str,
+    workspace_root: &std::path::Path,
+    role: &str,
+    task: &str,
 ) -> String {
-    let args: Value = serde_json::from_str(args_json).unwrap_or_else(|_| json!({}));
-    match tool_name {
-        "list_dir" => {
-            let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let dir = match safe_workspace_path(workspace_root, rel) {
-                Ok(d) => d,
-                Err(e) => return e,
-            };
-            match std::fs::read_dir(&dir) {
-                Ok(rd) => {
-                    let mut items: Vec<String> = rd
-                        .flatten()
-                        .filter_map(|e| {
-                            let n = e.file_name().to_string_lossy().to_string();
-                            if n.starts_with('.') {
-                                return None;
-                            }
-                            let suffix = if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                                "/"
-                            } else {
-                                ""
-                            };
-                            Some(format!("{}{}", n, suffix))
-                        })
-                        .collect();
-                    items.sort();
-                    if items.is_empty() {
-                        "(empty directory)".into()
-                    } else {
-                        items.join("\n")
-                    }
-                }
-                Err(e) => format!("Error listing {}: {}", dir.display(), e),
-            }
+    let tools = builtin_tool_schemas(AccessMode::ReadOnly, ExecutionMode::Standard);
+    let mut msgs = vec![
+        AgentMessage {
+            role: "system".into(),
+            content: Some(format!(
+                "You are a specialist sub-agent ({role}) working inside `{}`. Use read-only tools (`list_dir`, `read_file`, `grep_search`) to complete the delegated subtask and report concise, evidence-backed findings.",
+                workspace_root.display()
+            )),
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        AgentMessage {
+            role: "user".into(),
+            content: Some(task.into()),
+            tool_calls: None,
+            tool_call_id: None,
+        },
+    ];
+
+    for _step in 0..6 {
+        let body = json!({
+            "model": model_name,
+            "messages": msgs,
+            "tools": tools,
+        });
+        let mut req = http.post(url).json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
         }
-        "read_file" => {
-            let rel = args
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(150) as usize;
-            let path = match safe_workspace_path(workspace_root, rel) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            match std::fs::read_to_string(&path) {
-                Ok(text) => text
-                    .lines()
-                    .enumerate()
-                    .skip(offset - 1)
-                    .take(limit)
-                    .map(|(i, l)| format!("{}: {}", i + 1, l))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                Err(e) => format!("Error reading {}: {}", path.display(), e),
-            }
+        let Ok(resp) = req.send().await else {
+            return format!("[Sub-agent {role} failed to reach provider]");
+        };
+        if !resp.status().is_success() {
+            return format!("[Sub-agent {role} provider error: {}]", resp.status());
         }
-        "write_file" => {
-            if mode == AccessMode::ReadOnly {
-                return "Denied: session is in Read Only mode.".into();
-            }
-            let rel = args
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let path = match safe_workspace_path(workspace_root, rel) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&path, content) {
-                Ok(()) => format!("Wrote {} bytes to {}", content.len(), rel),
-                Err(e) => format!("Error writing {}: {}", rel, e),
-            }
+        let Ok(parsed) = resp.json::<AgentChatResponse>().await else {
+            return format!("[Sub-agent {role} failed to parse response]");
+        };
+        let Some(choice) = parsed.choices.into_iter().next() else {
+            break;
+        };
+        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        if tool_calls.is_empty() {
+            let reply = choice.message.content.unwrap_or_default();
+            return format!("[Sub-agent: {role}]\n{reply}");
         }
-        "edit_file" => {
-            if mode == AccessMode::ReadOnly {
-                return "Denied: session is in Read Only mode.".into();
-            }
-            let rel = args
-                .get("file_path")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-            let replacement = args
-                .get("replacement")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if target.is_empty() {
-                return "Error: target cannot be empty.".into();
-            }
-            let path = match safe_workspace_path(workspace_root, rel) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            match std::fs::read_to_string(&path) {
-                Ok(orig) => {
-                    if !orig.contains(target) {
-                        return format!("Target text not found in {}", rel);
-                    }
-                    let updated = orig.replacen(target, replacement, 1);
-                    match std::fs::write(&path, updated) {
-                        Ok(()) => format!("Updated {}", rel),
-                        Err(e) => format!("Error saving {}: {}", rel, e),
-                    }
-                }
-                Err(e) => format!("Error reading {}: {}", rel, e),
-            }
+
+        msgs.push(AgentMessage {
+            role: "assistant".into(),
+            content: choice.message.content,
+            tool_calls: Some(tool_calls.clone()),
+            tool_call_id: None,
+        });
+
+        for tc in tool_calls {
+            let result = execute_tool_async(
+                &tc.function.name,
+                &tc.function.arguments,
+                workspace_root,
+                AccessMode::ReadOnly,
+            )
+            .await;
+            msgs.push(AgentMessage {
+                role: "tool".into(),
+                content: Some(result),
+                tool_calls: None,
+                tool_call_id: Some(tc.id),
+            });
         }
-        "grep_search" => {
-            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-            if query.is_empty() {
-                return "Empty query.".into();
-            }
-            let out = std::process::Command::new("grep")
-                .args([
-                    "-rn",
-                    "--exclude-dir=target",
-                    "--exclude-dir=.git",
-                    query,
-                    ".",
-                ])
-                .current_dir(workspace_root)
-                .output();
-            match out {
-                Ok(o) => {
-                    let text = String::from_utf8_lossy(&o.stdout);
-                    let lines: Vec<&str> = text.lines().take(40).collect();
-                    if lines.is_empty() {
-                        "No matches found.".into()
-                    } else {
-                        lines.join("\n")
-                    }
-                }
-                Err(e) => format!("grep error: {}", e),
-            }
-        }
-        "run_bash" => {
-            if mode == AccessMode::ReadOnly {
-                return "Denied: session is in Read Only mode.".into();
-            }
-            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            let out = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .current_dir(workspace_root)
-                .output();
-            match out {
-                Ok(o) => {
-                    let combined = format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&o.stdout),
-                        String::from_utf8_lossy(&o.stderr)
-                    );
-                    combined.chars().take(4000).collect()
-                }
-                Err(e) => format!("Shell error: {}", e),
-            }
-        }
-        other => format!("Unknown tool: {}", other),
     }
+
+    format!("[Sub-agent: {role}] Reached step limit (6) without final summary.")
 }
 
-/// Runs a pure-Rust multi-turn Tool-Calling Agent Loop with interactive approval support.
+/// Runs a pure-Rust multi-turn Tool-Calling Agent Loop with interactive approval,
+/// OS-level write sandboxing, command timeouts, and Agent Teamwork sub-agents.
 pub fn spawn_agent_loop(
     provider: ModelProvider,
     model: ModelConfig,
     history: Vec<ChatCompletionMessage>,
     workspace_root: PathBuf,
     mode: AccessMode,
+    exec_mode: ExecutionMode,
 ) -> mpsc::UnboundedReceiver<AgentEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
 
@@ -399,17 +228,24 @@ pub fn spawn_agent_loop(
             return;
         }
 
+        let effective_mode = if exec_mode == ExecutionMode::Plan {
+            AccessMode::ReadOnly
+        } else {
+            mode
+        };
+        let max_steps = match exec_mode {
+            ExecutionMode::Standard => 12,
+            ExecutionMode::Plan => 10,
+            ExecutionMode::AgentTeamwork => 20,
+        };
+
         let http = reqwest::Client::new();
         let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
-        let tools = builtin_tool_schemas();
+        let tools = builtin_tool_schemas(effective_mode, exec_mode);
 
         let mut msgs: Vec<AgentMessage> = vec![AgentMessage {
             role: "system".into(),
-            content: Some(format!(
-                "You are Open Harness, a pure-Rust coding agent working in `{}` (mode: {}). Use workspace tools when reading, editing, searching, or running commands, then answer concisely in Markdown.",
-                workspace_root.display(),
-                mode.label()
-            )),
+            content: Some(system_prompt_for(&workspace_root, effective_mode, exec_mode)),
             tool_calls: None,
             tool_call_id: None,
         }];
@@ -427,7 +263,7 @@ pub fn spawn_agent_loop(
         let mut total_all = 0u64;
         let mut total_cached = 0u64;
 
-        for _step in 0..10 {
+        for _step in 0..max_steps {
             let body = json!({
                 "model": model.model_name,
                 "messages": msgs,
@@ -496,7 +332,7 @@ pub fn spawn_agent_loop(
 
             for tc in tool_calls {
                 // Human-in-the-loop approval for run_bash in Workspace Write mode
-                if tc.function.name == "run_bash" && mode == AccessMode::Standard {
+                if tc.function.name == "run_bash" && effective_mode == AccessMode::Standard {
                     let (resp_tx, resp_rx) = oneshot::channel();
                     let _ = tx.send(AgentEvent::ApprovalRequired {
                         tool_name: tc.function.name.clone(),
@@ -523,12 +359,35 @@ pub fn spawn_agent_loop(
                 }
 
                 let t0 = std::time::Instant::now();
-                let result = execute_tool(
-                    &tc.function.name,
-                    &tc.function.arguments,
-                    &workspace_root,
-                    mode,
-                );
+                let result = if tc.function.name == "run_subagent"
+                    && exec_mode == ExecutionMode::AgentTeamwork
+                {
+                    let args: Value =
+                        serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| json!({}));
+                    let role = args
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Specialist");
+                    let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
+                    run_subagent_loop(
+                        &http,
+                        &url,
+                        &api_key,
+                        &model.model_name,
+                        &workspace_root,
+                        role,
+                        task,
+                    )
+                    .await
+                } else {
+                    execute_tool_async(
+                        &tc.function.name,
+                        &tc.function.arguments,
+                        &workspace_root,
+                        effective_mode,
+                    )
+                    .await
+                };
                 let dur = t0.elapsed().as_millis().max(1) as u64;
                 let _ = tx.send(AgentEvent::ToolExecuted {
                     tool_name: tc.function.name.clone(),
@@ -545,7 +404,9 @@ pub fn spawn_agent_loop(
             }
         }
 
-        let _ = tx.send(AgentEvent::Error("Agent reached max tool turns (10).".into()));
+        let _ = tx.send(AgentEvent::Error(format!(
+            "Agent reached max tool turns ({max_steps})."
+        )));
     });
 
     rx
@@ -554,13 +415,43 @@ pub fn spawn_agent_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{execute_tool, run_bash_async};
+
+    fn schema_names(mode: AccessMode, exec: ExecutionMode) -> Vec<String> {
+        builtin_tool_schemas(mode, exec)
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    }
 
     #[test]
-    fn read_only_denies_write_and_bash_while_workspace_write_allows_edit() {
-        let dir = std::env::temp_dir().join(format!("open-harness-agent-{}", uuid::Uuid::new_v4()));
+    fn tool_schemas_filter_by_access_and_execution_mode() {
+        let ro = schema_names(AccessMode::ReadOnly, ExecutionMode::Standard);
+        assert_eq!(ro, vec!["list_dir", "read_file", "grep_search"]);
+
+        let plan = schema_names(AccessMode::FullAccess, ExecutionMode::Plan);
+        assert_eq!(plan, vec!["list_dir", "read_file", "grep_search"]);
+
+        let std_write = schema_names(AccessMode::Standard, ExecutionMode::Standard);
+        assert!(std_write.contains(&"write_file".to_string()));
+        assert!(std_write.contains(&"run_bash".to_string()));
+        assert!(!std_write.contains(&"run_subagent".to_string()));
+
+        let teamwork = schema_names(AccessMode::Standard, ExecutionMode::AgentTeamwork);
+        assert!(teamwork.contains(&"run_subagent".to_string()));
+    }
+
+    #[test]
+    fn read_only_denies_write_workspace_write_confines_and_full_access_allows_external() {
+        let dir = std::env::temp_dir().join(format!("open-harness-ws-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("open-harness-ext-{}.txt", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let bash_res = execute_tool("run_bash", r#"{"command":"echo hi"}"#, &dir, AccessMode::ReadOnly);
+        let bash_res =
+            execute_tool("run_bash", r#"{"command":"echo hi"}"#, &dir, AccessMode::ReadOnly);
         assert!(bash_res.contains("Denied"));
 
         let ro_write = execute_tool(
@@ -592,11 +483,58 @@ mod tests {
 
         let escape = execute_tool(
             "read_file",
-            r#"{"file_path":"../etc/passwd"}"#,
+            &json!({ "file_path": outside.to_string_lossy() }).to_string(),
             &dir,
-            AccessMode::ReadOnly,
+            AccessMode::Standard,
         );
         assert!(escape.contains("escapes workspace boundary"));
+
+        // Full access allows absolute paths outside workspace
+        let full_w = execute_tool(
+            "write_file",
+            &json!({ "file_path": outside.to_string_lossy(), "content": "external ok" }).to_string(),
+            &dir,
+            AccessMode::FullAccess,
+        );
+        assert!(full_w.contains("Wrote"));
+        let full_r = execute_tool(
+            "read_file",
+            &json!({ "file_path": outside.to_string_lossy() }).to_string(),
+            &dir,
+            AccessMode::FullAccess,
+        );
+        assert!(full_r.contains("external ok"));
+
+        let _ = std::fs::remove_file(outside);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn run_bash_enforces_timeout_and_macos_seatbelt_sandbox() {
+        let dir = std::env::temp_dir().join(format!("open-harness-sb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Timeout protection
+        let timed_out = run_bash_async("sleep 5", &dir, AccessMode::FullAccess, 1).await;
+        assert!(timed_out.contains("timed out"));
+
+        // Normal command inside workspace works
+        let ok = run_bash_async("echo sandbox_ok > inside.txt && cat inside.txt", &dir, AccessMode::Standard, 10).await;
+        assert!(ok.contains("sandbox_ok"));
+
+        // On macOS, Seatbelt denies writing outside workspace/tmp (e.g. $HOME)
+        #[cfg(target_os = "macos")]
+        if std::path::Path::new("/usr/bin/sandbox-exec").exists()
+            && let Ok(home) = std::env::var("HOME")
+        {
+            let probe = format!("{}/.open-harness-seatbelt-probe-{}", home, uuid::Uuid::new_v4());
+            let cmd = format!("touch '{}'", probe);
+            let res = run_bash_async(&cmd, &dir, AccessMode::Standard, 10).await;
+            assert!(
+                !std::path::Path::new(&probe).exists(),
+                "Seatbelt should block writes outside workspace, got: {res}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(dir);
     }

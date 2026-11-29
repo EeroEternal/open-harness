@@ -4,8 +4,8 @@ use crate::state::{HarnessApp, PendingApproval};
 use chrono::Utc;
 use gpui::{Context, KeyDownEvent, Window};
 use open_harness_core::{
-    AgentEvent, ApprovalDecision, ChatCompletionMessage, Message, MessageRole, Session,
-    TelemetryStats, TrajectoryStep, parse_markdown_blocks, spawn_agent_loop,
+    AgentEvent, ApprovalDecision, ChatCompletionMessage, ExecutionMode, Message, MessageRole,
+    Session, TelemetryStats, TrajectoryStep, parse_markdown_blocks, spawn_agent_loop,
 };
 use uuid::Uuid;
 
@@ -194,9 +194,24 @@ impl HarnessApp {
         self.runtime_status = "Rust Agent (running)".into();
         cx.notify();
 
+        let exec_mode = if self.agent_teamwork_enabled {
+            ExecutionMode::AgentTeamwork
+        } else if self.plan_mode {
+            ExecutionMode::Plan
+        } else {
+            ExecutionMode::Standard
+        };
+
         let mut rx = {
             let _guard = rt.enter();
-            spawn_agent_loop(provider_cfg, model_cfg, history, ws_root, active_mode)
+            spawn_agent_loop(
+                provider_cfg,
+                model_cfg,
+                history,
+                ws_root,
+                active_mode,
+                exec_mode,
+            )
         };
 
         cx.spawn(async move |this, cx| {

@@ -5,8 +5,10 @@ pub mod search_index;
 pub mod session;
 pub mod storage;
 pub mod stream;
+pub mod tools;
 
-pub use agent::{AgentEvent, ApprovalDecision, execute_tool, spawn_agent_loop};
+pub use agent::{AgentEvent, ApprovalDecision, spawn_agent_loop};
+pub use tools::{ExecutionMode, execute_tool};
 pub use markdown::parse_markdown_blocks;
 pub use model::{ModelConfig, ModelProvider, ProviderKind};
 pub use search_index::SearchIndex;
