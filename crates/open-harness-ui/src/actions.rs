@@ -130,8 +130,8 @@ impl HarnessApp {
     }
 
     pub fn submit_composer(&mut self, cx: &mut Context<Self>) {
-        let prompt = self.composer_text.trim().to_string();
-        if prompt.is_empty() {
+        let raw_prompt = self.composer_text.trim().to_string();
+        if raw_prompt.is_empty() && self.attached_files.is_empty() {
             return;
         }
         self.composer_text.clear();
@@ -141,17 +141,67 @@ impl HarnessApp {
             let _ = idx.save_draft(self.active_session_id, "");
         }
         self.overlay.close();
+        self.status_toast = None;
 
-        if prompt == "/clear" {
+        // Built-in slash commands
+        if raw_prompt == "/clear" {
             if let Some(sess) = self.active_session_mut() {
                 sess.messages.clear();
                 sess.trajectory.clear();
                 sess.telemetry = TelemetryStats::default();
             }
-            let _ = self.store.save(&self.workspaces);
+            self.persist_workspaces();
             cx.notify();
             return;
         }
+        if raw_prompt == "/compact" {
+            self.compact_active_session();
+            cx.notify();
+            return;
+        }
+        if raw_prompt == "/export" {
+            self.export_active_session();
+            cx.notify();
+            return;
+        }
+        if raw_prompt == "/plan" {
+            self.plan_mode = !self.plan_mode;
+            self.status_toast = Some(if self.plan_mode {
+                "Entered Plan mode".into()
+            } else {
+                "Exited Plan mode".into()
+            });
+            cx.notify();
+            return;
+        }
+        if let Some(goal_rest) = raw_prompt.strip_prefix("/goal") {
+            let g = goal_rest.trim().to_string();
+            if g.is_empty() {
+                self.session_goal = None;
+                self.status_toast = Some("Cleared session goal.".into());
+            } else {
+                self.session_goal = Some(g);
+                self.status_toast = Some("Updated session goal.".into());
+            }
+            cx.notify();
+            return;
+        }
+
+        // Build final prompt including attached files & active plan/goal context
+        let mut prompt = String::new();
+        if self.plan_mode {
+            prompt.push_str("[Plan Mode: outline your step-by-step plan before executing]\n\n");
+        }
+        if let Some(goal) = &self.session_goal {
+            prompt.push_str(&format!("[Session Goal: {}]\n\n", goal));
+        }
+        for af in std::mem::take(&mut self.attached_files) {
+            prompt.push_str(&format!(
+                "Attached file `{}` ({}):\n```\n{}\n```\n\n",
+                af.name, af.path, af.preview
+            ));
+        }
+        prompt.push_str(&raw_prompt);
 
         let (sess_model_id, history) = {
             let Some(sess) = self.active_session_mut() else {
@@ -386,6 +436,13 @@ impl HarnessApp {
                     self.input_focus = InputFocus::Composer;
                     self.search_query.clear();
                 }
+                InputFocus::TrajectorySearch => {
+                    self.input_focus = InputFocus::Composer;
+                    self.trajectory_query.clear();
+                }
+                InputFocus::TerminalInput => {
+                    self.input_focus = InputFocus::Composer;
+                }
                 InputFocus::Composer => {
                     self.overlay.close();
                 }
@@ -407,6 +464,8 @@ impl HarnessApp {
                     InputFocus::EditProviderKey(_) => self.provider_key_buffer.push_str(text.trim()),
                     InputFocus::RenameSession(_) => self.rename_buffer.push_str(&text),
                     InputFocus::Search => self.search_query.push_str(&text),
+                    InputFocus::TrajectorySearch => self.trajectory_query.push_str(&text),
+                    InputFocus::TerminalInput => self.terminal_input.push_str(text.trim()),
                     InputFocus::Composer => self.insert_composer_str(&text),
                 }
                 cx.notify();
@@ -420,6 +479,8 @@ impl HarnessApp {
                 InputFocus::EditProviderKey(_) => self.provider_key_buffer.clear(),
                 InputFocus::RenameSession(_) => self.rename_buffer.clear(),
                 InputFocus::Search => self.search_query.clear(),
+                InputFocus::TrajectorySearch => self.trajectory_query.clear(),
+                InputFocus::TerminalInput => self.terminal_input.clear(),
                 InputFocus::Composer => {
                     self.composer_text.clear();
                     self.cursor_pos = 0;
@@ -481,7 +542,15 @@ impl HarnessApp {
                     self.commit_rename_session();
                     cx.notify();
                 }
-                InputFocus::Search => {}
+                InputFocus::Search | InputFocus::TrajectorySearch => {}
+                InputFocus::TerminalInput => {
+                    let cmd = self.terminal_input.trim().to_string();
+                    self.terminal_input.clear();
+                    if !cmd.is_empty() {
+                        self.run_workspace_command(&cmd);
+                    }
+                    cx.notify();
+                }
                 InputFocus::Composer => {
                     if mods.shift {
                         self.insert_composer_str("\n");
@@ -505,6 +574,12 @@ impl HarnessApp {
                 InputFocus::Search => {
                     self.search_query.pop();
                 }
+                InputFocus::TrajectorySearch => {
+                    self.trajectory_query.pop();
+                }
+                InputFocus::TerminalInput => {
+                    self.terminal_input.pop();
+                }
                 InputFocus::Composer => {
                     let pos = self.cursor_pos.min(self.composer_text.len());
                     if pos > 0 {
@@ -520,20 +595,24 @@ impl HarnessApp {
         }
 
         if let Some(ch) = &event.keystroke.key_char
-            && !mods.platform && !mods.control {
-                match self.input_focus {
-                    InputFocus::EditProviderKey(_) => self.provider_key_buffer.push_str(ch),
-                    InputFocus::RenameSession(_) => self.rename_buffer.push_str(ch),
-                    InputFocus::Search => self.search_query.push_str(ch),
-                    InputFocus::Composer => {
-                        if self.overlay != ActiveOverlay::None && !self.overlay.is_settings() {
-                            self.overlay.close();
-                        }
-                        self.insert_composer_str(ch);
+            && !mods.platform
+            && !mods.control
+        {
+            match self.input_focus {
+                InputFocus::EditProviderKey(_) => self.provider_key_buffer.push_str(ch),
+                InputFocus::RenameSession(_) => self.rename_buffer.push_str(ch),
+                InputFocus::Search => self.search_query.push_str(ch),
+                InputFocus::TrajectorySearch => self.trajectory_query.push_str(ch),
+                InputFocus::TerminalInput => self.terminal_input.push_str(ch),
+                InputFocus::Composer => {
+                    if self.overlay != ActiveOverlay::None && !self.overlay.is_settings() {
+                        self.overlay.close();
                     }
+                    self.insert_composer_str(ch);
                 }
-                cx.notify();
             }
+            cx.notify();
+        }
     }
 }
 

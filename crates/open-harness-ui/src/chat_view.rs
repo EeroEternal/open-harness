@@ -1,9 +1,13 @@
 use crate::composer::render_composer;
 use crate::icons::{dots_icon, dsh_icon, right_panel_icon, sidebar_icon};
+use crate::overlay::ActiveOverlay;
+use crate::sections::render_section_view;
 use crate::state::{ActiveSection, HarnessApp};
 use crate::theme::HarnessTheme;
 use crate::trajectory::render_trajectory;
-use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
+use gpui::{
+    Context, IntoElement, MouseButton, ParentElement, Styled, deferred, div, prelude::*, px,
+};
 use open_harness_core::{ContentBlock, Message, MessageRole, Session, SessionTab};
 
 pub fn render_main_pane(
@@ -89,6 +93,13 @@ pub fn render_main_pane(
                                 .justify_center()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overlay.toggle(ActiveOverlay::SessionMenu);
+                                    cx.notify();
+                                }))
                                 .child(dots_icon(theme.text_secondary)),
                         )
                         .when(!app.right_panel_open, |row| {
@@ -356,188 +367,64 @@ pub fn render_main_pane(
                 })
                 // Bottom Composer & Telemetry
                 .child(render_composer(app, session, theme, cx))
+                // Session Header More Menu Popover
+                .when(app.overlay == ActiveOverlay::SessionMenu, |pane| {
+                    pane.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .right(px(16.0))
+                                .top(px(44.0))
+                                .w(px(190.0))
+                                .p_1p5()
+                                .rounded_xl()
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("sm-compact")
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.compact_active_session();
+                                            cx.notify();
+                                        }))
+                                        .child("Compact history"),
+                                )
+                                .child(
+                                    div()
+                                        .id("sm-export")
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_active_session();
+                                            cx.notify();
+                                        }))
+                                        .child("Export session (.md)"),
+                                ),
+                        )
+                        .with_priority(20),
+                    )
+                })
         })
-}
-
-fn render_section_view(
-    app: &HarnessApp,
-    theme: &HarnessTheme,
-    _cx: &mut Context<HarnessApp>,
-) -> impl IntoElement {
-    if app.active_section == ActiveSection::Automation {
-        return div()
-            .id("section-scroll")
-            .flex_1()
-            .px_8()
-            .py_6()
-            .flex()
-            .flex_col()
-            .gap_5()
-            // Top Row: Title + "+ New" black pill button (Screenshot 9)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_primary)
-                            .child("Automation tasks"),
-                    )
-                    .child(
-                        div()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded_full()
-                            .bg(theme.badge_bg)
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(gpui::white())
-                            .child(dsh_icon("plus-outline", 13.0, gpui::rgb(0xffffff)))
-                            .child("New"),
-                    ),
-            )
-            // Tabs: Enabled | Paused | Ended | All
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .child(
-                        div()
-                            .px_3()
-                            .py_1()
-                            .rounded_lg()
-                            .bg(theme.active_item_bg)
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .child("Enabled"),
-                    )
-                    .child(div().px_3().py_1().text_color(theme.text_secondary).child("Paused"))
-                    .child(div().px_3().py_1().text_color(theme.text_secondary).child("Ended"))
-                    .child(div().px_3().py_1().text_color(theme.text_secondary).child("All")),
-            )
-            // Search bar
-            .child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme.text_muted)
-                    .child(dsh_icon("search-outline", 14.0, theme.text_muted))
-                    .child("Search automation tasks"),
-            )
-            // Centered Empty State
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(dsh_icon("alarm-clock-outline", 40.0, theme.border_strong))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.text_muted)
-                            .child("No active automation tasks"),
-                    )
-                    .child(
-                        div()
-                            .mt_1()
-                            .px_4()
-                            .py_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .bg(theme.card_bg)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover_bg))
-                            .child("New automation task"),
-                    ),
-            )
-            .into_any_element();
-    }
-
-    let cards: Vec<(&str, String)> = match app.active_section {
-        ActiveSection::Plugins => vec![
-            ("dsh-sdk-jsonrpc-server", format!("Runtime bridge: {}", app.dsh_status)),
-            ("mcp", "Model Context Protocol stdio/SSE tool bridge (managed by dsh)".into()),
-            ("lsp", "Language Server Protocol diagnostics & symbol lookup".into()),
-            ("sandbox", "macOS Seatbelt / Linux bwrap & Landlock process isolation".into()),
-        ],
-        ActiveSection::Settings => app
-            .providers
-            .iter()
-            .map(|p| {
-                let has_key = std::env::var(&p.api_key_env)
-                    .map(|v| !v.is_empty())
-                    .unwrap_or(false);
-                (
-                    p.kind.display_name(),
-                    format!(
-                        "{} · {} ({})",
-                        p.base_url,
-                        p.api_key_env,
-                        if has_key { "configured" } else { "not set" }
-                    ),
-                )
-            })
-            .collect(),
-        _ => vec![],
-    };
-
-    div()
-        .id("section-scroll")
-        .flex_1()
-        .p_6()
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .children(cards.into_iter().map(|(title, desc)| {
-            div()
-                .p_4()
-                .rounded_lg()
-                .border_1()
-                .border_color(theme.border_subtle)
-                .bg(theme.table_header_bg)
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(desc),
-                )
-        }))
-        .into_any_element()
 }
 
 fn tab_item(

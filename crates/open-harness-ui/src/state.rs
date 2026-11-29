@@ -41,6 +41,30 @@ pub enum WorkspaceOrderBy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutomationTab {
+    Enabled,
+    Paused,
+    Ended,
+    All,
+}
+
+#[derive(Debug, Clone)]
+pub struct AutomationTask {
+    pub id: Uuid,
+    pub title: String,
+    pub schedule: String,
+    pub prompt: String,
+    pub status: AutomationTab,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachedFile {
+    pub name: String,
+    pub path: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchiveFilter {
     HideArchived,
     All,
@@ -102,8 +126,17 @@ pub struct HarnessApp {
     pub right_panel_fullscreen: bool,
     pub right_panel_mode: RightPanelMode,
     pub right_panel_files: Vec<(String, bool)>,
+    pub right_panel_subdir: std::path::PathBuf,
     pub right_panel_preview: Option<(String, String)>,
     pub right_panel_terminal_log: String,
+    pub terminal_input: String,
+    pub attached_files: Vec<AttachedFile>,
+    pub plan_mode: bool,
+    pub session_goal: Option<String>,
+    pub status_toast: Option<String>,
+    pub trajectory_query: String,
+    pub automation_tab: AutomationTab,
+    pub automation_tasks: Vec<AutomationTask>,
 }
 
 impl HarnessApp {
@@ -189,8 +222,17 @@ impl HarnessApp {
             right_panel_fullscreen: false,
             right_panel_mode: RightPanelMode::Start,
             right_panel_files: vec![],
+            right_panel_subdir: std::path::PathBuf::new(),
             right_panel_preview: None,
             right_panel_terminal_log: String::new(),
+            terminal_input: String::new(),
+            attached_files: vec![],
+            plan_mode: false,
+            session_goal: None,
+            status_toast: None,
+            trajectory_query: String::new(),
+            automation_tab: AutomationTab::Enabled,
+            automation_tasks: vec![],
         };
 
         // Blinking input cursor (530ms interval)
@@ -337,29 +379,17 @@ impl HarnessApp {
     }
 
     pub fn open_workspace_files(&mut self) {
-        self.right_panel_open = true;
-        self.right_panel_mode = RightPanelMode::Files;
-        self.right_panel_preview = None;
-        let root = self.expand_workspace_root();
-        let mut entries = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                entries.push((name, is_dir));
-            }
-        }
-        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        self.right_panel_files = entries;
+        self.right_panel_subdir.clear();
+        self.refresh_workspace_files();
     }
 
     pub fn preview_workspace_file(&mut self, filename: &str) {
-        let path = self.expand_workspace_root().join(filename);
+        let path = self
+            .resolve_workspace_path()
+            .join(&self.right_panel_subdir)
+            .join(filename);
         let content = std::fs::read_to_string(&path)
-            .map(|s| s.chars().take(2000).collect())
+            .map(|s| s.chars().take(3000).collect())
             .unwrap_or_else(|e| format!("Unable to read file: {}", e));
         self.right_panel_preview = Some((filename.to_string(), content));
     }

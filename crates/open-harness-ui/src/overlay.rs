@@ -27,8 +27,10 @@ impl DialogSize {
 pub enum ActiveOverlay {
     #[default]
     None,
+    AttachMenu,
     ModelMenu,
     ModeMenu,
+    SessionMenu,
     UserMenu,
     WorkspaceFilter,
     WorkspaceContext(Uuid),
@@ -72,6 +74,8 @@ pub enum InputFocus {
     #[default]
     Composer,
     Search,
+    TrajectorySearch,
+    TerminalInput,
     RenameSession(Uuid),
     EditProviderKey(String),
 }

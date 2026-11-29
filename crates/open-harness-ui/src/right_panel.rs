@@ -1,4 +1,5 @@
 use crate::icons::dsh_icon;
+use crate::overlay::InputFocus;
 use crate::state::HarnessApp;
 use crate::theme::HarnessTheme;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -367,15 +368,47 @@ fn render_files_view(
                                     )
                                     .child(
                                         div()
-                                            .id("rp-close-preview")
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(theme.text_muted)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.right_panel_preview = None;
-                                                cx.notify();
-                                            }))
-                                            .child("Close"),
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("rp-attach-preview")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(theme.accent_blue)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(gpui::white())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some((ref name, _)) =
+                                                                this.right_panel_preview
+                                                            {
+                                                                let p = this
+                                                                    .resolve_workspace_path()
+                                                                    .join(&this.right_panel_subdir)
+                                                                    .join(name);
+                                                                this.attach_path(p);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child("Attach"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("rp-close-preview")
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.text_muted)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.right_panel_preview = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Close"),
+                                            ),
                                     ),
                             )
                             .child(
@@ -402,10 +435,12 @@ fn render_files_view(
                         .text_xs()
                         .text_color(theme.text_primary)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !dir_flag {
+                            if dir_flag {
+                                this.navigate_workspace_dir(&fname);
+                            } else {
                                 this.preview_workspace_file(&fname);
-                                cx.notify();
                             }
+                            cx.notify();
                         }))
                         .child(dsh_icon(
                             if dir_flag {
@@ -426,6 +461,7 @@ fn render_terminal_view(
     theme: &HarnessTheme,
     cx: &mut Context<HarnessApp>,
 ) -> impl IntoElement {
+    let focused = app.input_focus == InputFocus::TerminalInput;
     div()
         .flex_1()
         .min_h_0()
@@ -454,10 +490,57 @@ fn render_terminal_view(
                 .text_xs()
                 .text_color(theme.text_primary)
                 .child(if app.right_panel_terminal_log.is_empty() {
-                    "Click a quick command above to inspect the workspace.".to_string()
+                    "Type a shell command below and press Enter (runs in active workspace)."
+                        .to_string()
                 } else {
                     app.right_panel_terminal_log.clone()
                 }),
+        )
+        // Interactive shell command input
+        .child(
+            div()
+                .id("rp-term-input")
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.card_bg)
+                .border_1()
+                .border_color(if focused {
+                    theme.accent_blue
+                } else {
+                    theme.border_strong
+                })
+                .cursor_text()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus_handle);
+                    this.input_focus = InputFocus::TerminalInput;
+                    cx.notify();
+                }))
+                .child(div().text_color(theme.accent_blue).child("$"))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(if app.terminal_input.is_empty() {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(if app.terminal_input.is_empty() {
+                            if focused {
+                                "|".to_string()
+                            } else {
+                                "Run command in workspace...".to_string()
+                            }
+                        } else if focused {
+                            format!("{}|", app.terminal_input)
+                        } else {
+                            app.terminal_input.clone()
+                        }),
+                ),
         )
 }
 

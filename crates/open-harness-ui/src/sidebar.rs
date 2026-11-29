@@ -244,12 +244,7 @@ pub fn render_sidebar(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.hover_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let idx = this.workspaces.len() + 1;
-                                    this.add_workspace(
-                                        format!("workspace-{}", idx),
-                                        format!("~/github/workspace-{}", idx),
-                                    );
-                                    cx.notify();
+                                    this.pick_workspace_folder(cx);
                                 }))
                                 .child(dsh_icon(
                                     "project-add-outline",

@@ -36,8 +36,9 @@ pub fn render_composer(
 
     let mode_label = session.mode.label();
     let telemetry = &session.telemetry;
-    let has_text = !app.composer_text.trim().is_empty();
+    let has_text = !app.composer_text.trim().is_empty() || !app.attached_files.is_empty();
     let show_slash = app.composer_text.starts_with('/') && !app.composer_text.contains(' ');
+    let attach_open = app.overlay == ActiveOverlay::AttachMenu;
     let mode_open = app.overlay == ActiveOverlay::ModeMenu;
     let model_open = app.overlay == ActiveOverlay::ModelMenu;
 
@@ -77,7 +78,91 @@ pub fn render_composer(
                         .p_3()
                         .flex()
                         .flex_col()
-                        .gap_3()
+                        .gap_2()
+                        // Status pills (Plan mode / Goal / Attached files)
+                        .when(
+                            app.plan_mode
+                                || app.session_goal.is_some()
+                                || !app.attached_files.is_empty(),
+                            |card| {
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .when(app.plan_mode, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("plan-mode-chip")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(theme.user_bg)
+                                                    .text_xs()
+                                                    .text_color(theme.user_fg)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.plan_mode = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Plan mode ×"),
+                                            )
+                                        })
+                                        .when_some(app.session_goal.clone(), |row, goal| {
+                                            row.child(
+                                                div()
+                                                    .id("goal-chip")
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(theme.assistant_bg)
+                                                    .text_xs()
+                                                    .text_color(theme.assistant_fg)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.session_goal = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(format!("Goal: {} ×", goal)),
+                                            )
+                                        })
+                                        .children(app.attached_files.iter().enumerate().map(
+                                            |(idx, f)| {
+                                                div()
+                                                    .id(gpui::SharedString::from(format!(
+                                                        "att-chip-{}",
+                                                        idx
+                                                    )))
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded_md()
+                                                    .bg(theme.sidebar_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.remove_attached_file(idx);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(dsh_icon(
+                                                        "paperclip-outline",
+                                                        12.0,
+                                                        theme.text_secondary,
+                                                    ))
+                                                    .child(format!("{} ×", f.name))
+                                            },
+                                        )),
+                                )
+                            },
+                        )
                         // Input area
                         .child(
                             div()
@@ -158,21 +243,21 @@ pub fn render_composer(
                                                 .id("attach-btn")
                                                 .size(px(30.0))
                                                 .rounded_full()
-                                                .bg(theme.sidebar_bg)
+                                                .when(attach_open, |d| d.bg(theme.active_item_bg))
+                                                .when(!attach_open, |d| {
+                                                    d.bg(theme.sidebar_bg)
+                                                        .hover(|s| s.bg(theme.hover_bg))
+                                                })
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme.hover_bg))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(ws) = this.active_workspace() {
-                                                        let p = ws.root_path.clone();
-                                                        this.insert_composer_str(&format!(
-                                                            "@{} ",
-                                                            p
-                                                        ));
-                                                        cx.notify();
-                                                    }
+                                                    this.overlay.toggle(ActiveOverlay::AttachMenu);
+                                                    cx.notify();
                                                 }))
                                                 .child(plus_icon(theme.text_primary)),
                                         )
@@ -336,6 +421,141 @@ pub fn render_composer(
                         ),
                 )
                 // DEFERRED FLOATING POPOVERS (ALWAYS ON TOP, ZERO OCCLUSION!)
+                // 1:1 Add & Commands Menu (matches user's screenshot)
+                .when(attach_open, |col| {
+                    col.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(px(126.0))
+                                .p_2()
+                                .rounded_2xl()
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("Add"),
+                                )
+                                .child(attach_menu_row(
+                                    "add-file",
+                                    "paperclip-outline",
+                                    "File",
+                                    "",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.pick_files_to_attach(cx);
+                                    }),
+                                ))
+                                .child(attach_menu_row(
+                                    "add-goal",
+                                    "goal-outline",
+                                    "Goal",
+                                    "Set or view the goal for a long-running task",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.overlay.close();
+                                        this.composer_text = "/goal ".into();
+                                        this.cursor_pos = this.composer_text.len();
+                                        this.input_focus = InputFocus::Composer;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(attach_menu_row(
+                                    "add-plan",
+                                    "plan-outline",
+                                    "Plan",
+                                    "Enter or leave plan mode",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.overlay.close();
+                                        this.plan_mode = !this.plan_mode;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(attach_menu_row(
+                                    "add-feedback",
+                                    "paper-plane-outline",
+                                    "Feedback",
+                                    "Record feedback about this session",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.overlay.close();
+                                        this.status_toast =
+                                            Some("Session feedback recorded.".into());
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .mt_1()
+                                        .px_2p5()
+                                        .py_1()
+                                        .text_xs()
+                                        .text_color(theme.text_muted)
+                                        .child("Commands"),
+                                )
+                                .child(attach_menu_row(
+                                    "cmd-compact",
+                                    "compact-outline",
+                                    "Compact",
+                                    "Compact older conversation history",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.compact_active_session();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(attach_menu_row(
+                                    "cmd-permission",
+                                    "shield-outline",
+                                    "Permission",
+                                    "Switch the permission preset (sandbox mode + approval policy)",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.overlay = ActiveOverlay::ModeMenu;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(attach_menu_row(
+                                    "cmd-model",
+                                    "database-outline",
+                                    "Model",
+                                    "Select the model for this conversation",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.overlay = ActiveOverlay::ModelMenu;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(attach_menu_row(
+                                    "cmd-export",
+                                    "download-outline",
+                                    "Export",
+                                    "Download this Session log as a Markdown archive",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.export_active_session();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .with_priority(15),
+                    )
+                })
                 .when(show_slash, |col| {
                     let filter = app.composer_text.to_lowercase();
                     let matches: Vec<_> = SLASH_COMMANDS
@@ -589,4 +809,43 @@ pub fn render_composer(
                     )
                 }),
         )
+}
+
+fn attach_menu_row(
+    id: &'static str,
+    icon_name: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    theme: &HarnessTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w_full()
+        .px_2p5()
+        .py_2()
+        .rounded_lg()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.hover_bg))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .child(dsh_icon(icon_name, 15.0, theme.text_primary))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child(title),
+                ),
+        )
+        .when(!desc.is_empty(), |row| {
+            row.child(div().text_xs().text_color(theme.text_muted).child(desc))
+        })
 }

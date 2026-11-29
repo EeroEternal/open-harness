@@ -1,4 +1,5 @@
 use crate::icons::dsh_icon;
+use crate::overlay::InputFocus;
 use crate::state::HarnessApp;
 use crate::theme::HarnessTheme;
 use gpui::{Context, IntoElement, ParentElement, Styled, div, prelude::*, px};
@@ -19,6 +20,17 @@ pub fn render_trajectory(
     theme: &HarnessTheme,
     cx: &mut Context<HarnessApp>,
 ) -> impl IntoElement {
+    let tq = app.trajectory_query.trim().to_lowercase();
+    let filtered_steps: Vec<&TrajectoryStep> = steps
+        .iter()
+        .filter(|s| {
+            tq.is_empty()
+                || s.tool_name.to_lowercase().contains(&tq)
+                || s.kind.to_lowercase().contains(&tq)
+                || s.summary.to_lowercase().contains(&tq)
+        })
+        .collect();
+    let search_focused = app.input_focus == InputFocus::TrajectorySearch;
     let selected_step = app
         .selected_trajectory_step
         .and_then(|idx| steps.iter().find(|s| s.step_index == idx));
@@ -60,20 +72,45 @@ pub fn render_trajectory(
                 )
                 .child(
                     div()
-                        .w(px(180.0))
+                        .id("traj-search-box")
+                        .w(px(190.0))
                         .px_2p5()
                         .py_1()
                         .rounded_md()
                         .bg(theme.sidebar_bg)
                         .border_1()
-                        .border_color(theme.border_subtle)
+                        .border_color(if search_focused {
+                            theme.accent_blue
+                        } else {
+                            theme.border_subtle
+                        })
+                        .cursor_text()
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .text_xs()
-                        .text_color(theme.text_muted)
+                        .text_color(if app.trajectory_query.is_empty() {
+                            theme.text_muted
+                        } else {
+                            theme.text_primary
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle);
+                            this.input_focus = InputFocus::TrajectorySearch;
+                            cx.notify();
+                        }))
                         .child(dsh_icon("search-outline", 13.0, theme.text_muted))
-                        .child("Search"),
+                        .child(if app.trajectory_query.is_empty() {
+                            if search_focused {
+                                "|".to_string()
+                            } else {
+                                "Search".to_string()
+                            }
+                        } else if search_focused {
+                            format!("{}|", app.trajectory_query)
+                        } else {
+                            app.trajectory_query.clone()
+                        }),
                 ),
         )
         // Swimlane Timeline Strip (Input / Model / Tools)
@@ -114,16 +151,16 @@ pub fn render_trajectory(
                         .min_w_0()
                         .overflow_y_scroll()
                         .py_2()
-                        .when(steps.is_empty(), |d| {
+                        .when(filtered_steps.is_empty(), |d| {
                             d.child(
                                 div()
                                     .p_6()
                                     .text_sm()
                                     .text_color(theme.text_muted)
-                                    .child("No trajectory steps recorded in this session yet."),
+                                    .child("No matching trajectory steps."),
                             )
                         })
-                        .children(steps.iter().map(|step| {
+                        .children(filtered_steps.into_iter().map(|step| {
                             let step_idx = step.step_index;
                             let is_selected = app.selected_trajectory_step == Some(step_idx);
                             let (badge_bg, badge_fg) = match step.kind.as_str() {
