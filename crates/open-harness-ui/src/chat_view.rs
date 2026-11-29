@@ -1,5 +1,5 @@
 use crate::composer::render_composer;
-use crate::icons::{dots_icon, dsh_icon, plus_icon, right_panel_icon, sidebar_icon};
+use crate::icons::{dots_icon, dsh_icon, right_panel_icon, sidebar_icon};
 use crate::state::{ActiveSection, HarnessApp};
 use crate::theme::HarnessTheme;
 use crate::trajectory::render_trajectory;
@@ -91,42 +91,24 @@ pub fn render_main_pane(
                                 .hover(|s| s.bg(theme.hover_bg))
                                 .child(dots_icon(theme.text_secondary)),
                         )
-                        .child(
-                            div()
-                                .id("header-panel-btn")
-                                .size(px(28.0))
-                                .rounded_md()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_tab = if this.active_tab == SessionTab::Chat {
-                                        SessionTab::Trajectory
-                                    } else {
-                                        SessionTab::Chat
-                                    };
-                                    cx.notify();
-                                }))
-                                .child(right_panel_icon(theme.text_secondary)),
-                        )
-                        .child(
-                            div()
-                                .id("header-new-sess")
-                                .size(px(28.0))
-                                .rounded_md()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_new_session();
-                                    cx.notify();
-                                }))
-                                .child(plus_icon(theme.text_secondary)),
-                        ),
+                        .when(!app.right_panel_open, |row| {
+                            row.child(
+                                div()
+                                    .id("header-panel-btn")
+                                    .size(px(28.0))
+                                    .rounded_md()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.right_panel_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child(right_panel_icon(theme.text_secondary)),
+                            )
+                        }),
                 ),
         )
         // Non-session sections (Plugins / Automation / Settings)

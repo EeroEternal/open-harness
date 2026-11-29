@@ -353,6 +353,13 @@ impl HarnessApp {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
+        // Cmd+P opens Workspace files in right panel
+        if key == "p" && (mods.platform || mods.control) {
+            self.open_workspace_files();
+            cx.notify();
+            return;
+        }
+
         // Cmd+, toggles Settings modal
         if key == "," && (mods.platform || mods.control) {
             if self.overlay.is_settings() {

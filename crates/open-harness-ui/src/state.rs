@@ -1,5 +1,6 @@
 use crate::chat_view::render_main_pane;
 use crate::overlay::{ActiveOverlay, InputFocus};
+use crate::right_panel::{RightPanelMode, render_right_panel};
 use crate::settings_modal::{SettingsTab, render_settings_modal};
 use crate::sidebar::render_sidebar;
 use crate::theme::{AppearanceMode, HarnessTheme};
@@ -97,6 +98,12 @@ pub struct HarnessApp {
     pub rename_buffer: String,
     pub provider_key_buffer: String,
     pub is_generating: bool,
+    pub right_panel_open: bool,
+    pub right_panel_fullscreen: bool,
+    pub right_panel_mode: RightPanelMode,
+    pub right_panel_files: Vec<(String, bool)>,
+    pub right_panel_preview: Option<(String, String)>,
+    pub right_panel_terminal_log: String,
 }
 
 impl HarnessApp {
@@ -178,6 +185,12 @@ impl HarnessApp {
             rename_buffer: String::new(),
             provider_key_buffer: String::new(),
             is_generating: false,
+            right_panel_open: false,
+            right_panel_fullscreen: false,
+            right_panel_mode: RightPanelMode::Start,
+            right_panel_files: vec![],
+            right_panel_preview: None,
+            right_panel_terminal_log: String::new(),
         };
 
         // Blinking input cursor (530ms interval)
@@ -308,6 +321,67 @@ impl HarnessApp {
             .cloned()
             .unwrap_or_default();
         self.cursor_pos = self.composer_text.len();
+    }
+
+    fn expand_workspace_root(&self) -> std::path::PathBuf {
+        let raw = self
+            .active_workspace()
+            .map(|w| w.root_path.clone())
+            .unwrap_or_else(|| ".".into());
+        if let Some(rest) = raw.strip_prefix("~/")
+            && let Ok(home) = std::env::var("HOME")
+        {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+        std::path::PathBuf::from(raw)
+    }
+
+    pub fn open_workspace_files(&mut self) {
+        self.right_panel_open = true;
+        self.right_panel_mode = RightPanelMode::Files;
+        self.right_panel_preview = None;
+        let root = self.expand_workspace_root();
+        let mut entries = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                entries.push((name, is_dir));
+            }
+        }
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.right_panel_files = entries;
+    }
+
+    pub fn preview_workspace_file(&mut self, filename: &str) {
+        let path = self.expand_workspace_root().join(filename);
+        let content = std::fs::read_to_string(&path)
+            .map(|s| s.chars().take(2000).collect())
+            .unwrap_or_else(|e| format!("Unable to read file: {}", e));
+        self.right_panel_preview = Some((filename.to_string(), content));
+    }
+
+    pub fn run_workspace_command(&mut self, cmd: &str) {
+        let root = self.expand_workspace_root();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(&root)
+            .output();
+        match out {
+            Ok(o) => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                self.right_panel_terminal_log =
+                    format!("$ {}\n{}{}", cmd, stdout, stderr).trim().to_string();
+            }
+            Err(e) => {
+                self.right_panel_terminal_log = format!("$ {}\nError: {}", cmd, e);
+            }
+        }
     }
 
     pub fn persist_workspaces(&mut self) {
@@ -666,8 +740,13 @@ impl Render for HarnessApp {
             .when(self.sidebar_visible, |root| {
                 root.child(render_sidebar(self, &theme, cx))
             })
-            .when_some(session, |root, sess| {
-                root.child(render_main_pane(self, &sess, &theme, cx))
+            .when(!self.right_panel_fullscreen, |root| {
+                root.when_some(session, |r, sess| {
+                    r.child(render_main_pane(self, &sess, &theme, cx))
+                })
+            })
+            .when(self.right_panel_open, |root| {
+                root.child(render_right_panel(self, &theme, cx))
             })
             .when_some(settings_tab, |root, tab| {
                 root.child(
