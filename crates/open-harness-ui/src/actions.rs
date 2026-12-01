@@ -7,6 +7,8 @@ use open_harness_core::{
     AgentEvent, ApprovalDecision, ChatCompletionMessage, ExecutionMode, Message, MessageRole,
     Session, TelemetryStats, TrajectoryStep, parse_markdown_blocks, spawn_agent_loop,
 };
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
 impl HarnessApp {
@@ -26,6 +28,8 @@ impl HarnessApp {
     pub fn submit_composer(&mut self, cx: &mut Context<Self>) {
         let raw_prompt = self.composer_text.trim().to_string();
         if raw_prompt.is_empty() && self.attached_files.is_empty() {
+            self.status_toast = Some("Type a message or attach a file first.".into());
+            cx.notify();
             return;
         }
         self.composer_text.clear();
@@ -204,6 +208,8 @@ impl HarnessApp {
 
         let mut rx = {
             let _guard = rt.enter();
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.cancel_generation = Some(cancel.clone());
             spawn_agent_loop(
                 provider_cfg,
                 model_cfg,
@@ -211,12 +217,16 @@ impl HarnessApp {
                 ws_root,
                 active_mode,
                 exec_mode,
+                cancel,
             )
         };
 
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
-                let is_terminal = matches!(ev, AgentEvent::FinalAnswer(_) | AgentEvent::Error(_));
+                let is_terminal = matches!(
+                    ev,
+                    AgentEvent::FinalAnswer(_) | AgentEvent::Error(_) | AgentEvent::Stopped
+                );
                 let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
 
                 let _ = this.update(cx, |app, cx| {
@@ -320,6 +330,28 @@ impl HarnessApp {
                                     let text = format!("Error: {}", err);
                                     msg.raw_markdown = text.clone();
                                     msg.blocks = parse_markdown_blocks(&text);
+                                }
+                            }
+                            AgentEvent::Delta(delta) => {
+                                // Live streaming: append the token to the in-flight assistant message.
+                                if let Some(msg) =
+                                    sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
+                                {
+                                    msg.raw_markdown.push_str(&delta);
+                                    msg.blocks = parse_markdown_blocks(&msg.raw_markdown);
+                                }
+                            }
+                            AgentEvent::Stopped => {
+                                app.is_generating = false;
+                                app.runtime_status = "Rust Agent".into();
+                                app.cancel_generation = None;
+                                let note = "\n\n*— Generation stopped by user —*".to_string();
+                                if let Some(msg) =
+                                    sess.messages.iter_mut().find(|m| m.id == assistant_msg_id)
+                                    && !msg.raw_markdown.is_empty()
+                                {
+                                    msg.raw_markdown.push_str(&note);
+                                    msg.blocks = parse_markdown_blocks(&msg.raw_markdown);
                                 }
                             }
                         }

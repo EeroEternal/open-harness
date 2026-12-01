@@ -17,6 +17,7 @@ use open_harness_core::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
 
@@ -135,6 +136,8 @@ pub struct HarnessApp {
     pub settings: AppSettings,
     pub automation_tab: AutomationTab,
     pub automation_tasks: Vec<AutomationTask>,
+    /// Shared cancellation flag for the currently running agent loop (if any).
+    pub cancel_generation: Option<Arc<AtomicBool>>,
 }
 
 impl HarnessApp {
@@ -246,6 +249,7 @@ impl HarnessApp {
             settings,
             automation_tab: AutomationTab::Enabled,
             automation_tasks,
+            cancel_generation: None,
         };
 
         // Blinking input cursor (530ms interval)
@@ -755,6 +759,14 @@ impl HarnessApp {
                 ws.sessions.insert(0, forked);
                 let _ = self.store.save(&self.workspaces);
             }
+        cx.notify();
+    }
+    pub fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.cancel_generation.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.is_generating = false;
+        self.runtime_status = "Rust Agent (stopped)".into();
         cx.notify();
     }
 }

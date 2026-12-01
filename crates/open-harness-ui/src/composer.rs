@@ -351,7 +351,9 @@ pub fn render_composer(
                                                 .id("send-btn")
                                                 .size(px(30.0))
                                                 .rounded_full()
-                                                .bg(if has_text {
+                                                .bg(if app.is_generating {
+                                                    theme.danger_red
+                                                } else if has_text {
                                                     theme.accent_blue
                                                 } else {
                                                     theme.accent_blue_soft
@@ -361,13 +363,25 @@ pub fn render_composer(
                                                 .justify_center()
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.submit_composer(cx);
+                                                    if this.is_generating {
+                                                        this.stop_generation(cx);
+                                                    } else {
+                                                        this.submit_composer(cx);
+                                                    }
                                                 }))
-                                                .child(dsh_icon(
-                                                    "send-outline",
-                                                    15.0,
-                                                    gpui::rgb(0xffffff),
-                                                )),
+                                                .child(if app.is_generating {
+                                                    dsh_icon(
+                                                        "stop-fill",
+                                                        13.0,
+                                                        gpui::rgb(0xffffff),
+                                                    )
+                                                } else {
+                                                    dsh_icon(
+                                                        "send-outline",
+                                                        15.0,
+                                                        gpui::rgb(0xffffff),
+                                                    )
+                                                }),
                                         ),
                                 ),
                         ),

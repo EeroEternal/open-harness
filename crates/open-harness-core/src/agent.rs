@@ -3,10 +3,12 @@ use crate::session::AccessMode;
 use crate::stream::{ChatCompletionMessage, CompletionResult};
 use crate::tools::{ExecutionMode, builtin_tool_schemas, execute_tool_async};
 use anyhow::Context;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub enum AgentEvent {
         reason: String,
         responder: Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>,
     },
+    /// Incremental assistant text delta (streamed live to the UI).
+    Delta(String),
     ToolExecuted {
         tool_name: String,
         args_json: String,
@@ -28,6 +32,8 @@ pub enum AgentEvent {
         duration_ms: u64,
     },
     FinalAnswer(CompletionResult),
+    /// User pressed Stop; generation was cancelled.
+    Stopped,
     Error(String),
 }
 
@@ -59,8 +65,6 @@ struct AgentMessage {
 #[derive(Debug, Deserialize)]
 struct AgentChatResponse {
     choices: Vec<AgentChoice>,
-    #[serde(default)]
-    usage: Option<AgentUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +98,42 @@ struct AgentPromptDetails {
     cached_tokens: u64,
 }
 
+// --- SSE streaming structs (tool calls arrive as fragmented deltas) ---
+#[derive(Debug, Deserialize)]
+struct AgentStreamChunk {
+    #[serde(default)]
+    choices: Vec<AgentStreamChoice>,
+    #[serde(default)]
+    usage: Option<AgentUsage>,
+}
+#[derive(Debug, Deserialize)]
+struct AgentStreamChoice {
+    #[serde(default)]
+    delta: AgentStreamDelta,
+}
+#[derive(Debug, Default, Deserialize)]
+struct AgentStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<AgentStreamToolCall>>,
+}
+#[derive(Debug, Deserialize)]
+struct AgentStreamToolCall {
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<AgentStreamToolCallFn>,
+}
+#[derive(Debug, Default, Deserialize)]
+struct AgentStreamToolCallFn {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
 fn system_prompt_for(workspace_root: &std::path::Path, mode: AccessMode, exec_mode: ExecutionMode) -> String {
     let base = format!(
         "You are Open Harness, a pure-Rust coding agent working in `{}` (access: {}, execution: {}).",
@@ -116,6 +156,7 @@ fn system_prompt_for(workspace_root: &std::path::Path, mode: AccessMode, exec_mo
 
 /// Runs an isolated specialist sub-agent (no nested `run_subagent`, read-only inspection)
 /// and returns its final concise summary to the parent coordinator.
+#[allow(clippy::too_many_arguments)]
 async fn run_subagent_loop(
     http: &reqwest::Client,
     url: &str,
@@ -124,6 +165,7 @@ async fn run_subagent_loop(
     workspace_root: &std::path::Path,
     role: &str,
     task: &str,
+    cancel: &Arc<AtomicBool>,
 ) -> String {
     let tools = builtin_tool_schemas(AccessMode::ReadOnly, ExecutionMode::Standard);
     let mut msgs = vec![
@@ -145,6 +187,9 @@ async fn run_subagent_loop(
     ];
 
     for _step in 0..6 {
+        if cancel.load(Ordering::Relaxed) {
+            return format!("[Sub-agent: {role} cancelled]");
+        }
         let body = json!({
             "model": model_name,
             "messages": msgs,
@@ -208,6 +253,7 @@ pub fn spawn_agent_loop(
     workspace_root: PathBuf,
     mode: AccessMode,
     exec_mode: ExecutionMode,
+    cancel: Arc<AtomicBool>,
 ) -> mpsc::UnboundedReceiver<AgentEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
 
@@ -262,12 +308,20 @@ pub fn spawn_agent_loop(
         let mut total_comp = 0u64;
         let mut total_all = 0u64;
         let mut total_cached = 0u64;
+        // Accumulated assistant text across all steps, streamed live via `AgentEvent::Delta`.
+        let mut full_response_text = String::new();
 
         for _step in 0..max_steps {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(AgentEvent::Stopped);
+                return;
+            }
             let body = json!({
                 "model": model.model_name,
                 "messages": msgs,
                 "tools": tools,
+                "stream": true,
+                "stream_options": { "include_usage": true },
             });
             let mut req = http.post(&url).json(&body);
             if !api_key.is_empty() {
@@ -293,26 +347,112 @@ pub fn spawn_agent_loop(
                 )));
                 return;
             }
-            let parsed: AgentChatResponse = match resp.json().await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(AgentEvent::Error(format!("Parse error: {}", e)));
+
+            // Consume the SSE stream, emitting live text deltas and assembling
+            // fragmented tool-call deltas (OpenAI-compatible streaming protocol).
+            let mut byte_stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let mut step_content = String::new();
+            let mut tc_fragments: Vec<Option<(String, String, String)>> = Vec::new();
+            let mut step_usage: Option<AgentUsage> = None;
+
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(AgentEvent::Stopped);
                     return;
                 }
-            };
-            if let Some(u) = parsed.usage {
+                // Await the next chunk with a short timeout so cancellation is
+                // noticed promptly even while the provider is slowly streaming.
+                let chunk_res = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    byte_stream.next(),
+                )
+                .await;
+                let chunk_res = match chunk_res {
+                    Ok(c) => c,
+                    Err(_elapsed) => continue,
+                };
+                let Some(chunk_res) = chunk_res else {
+                    break;
+                };
+                let Ok(bytes) = chunk_res else {
+                    break;
+                };
+                buf.push_str(&String::from_utf8_lossy(&bytes));
+                while let Some(nl) = buf.find('\n') {
+                    let line = buf[..nl].to_string();
+                    buf.drain(..=nl);
+                    let Some(payload) = line.trim().strip_prefix("data:") else {
+                        continue;
+                    };
+                    let payload = payload.trim();
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    if payload == "[DONE]" {
+                        buf.clear();
+                        break;
+                    }
+                    let Ok(chunk) = serde_json::from_str::<AgentStreamChunk>(payload) else {
+                        continue;
+                    };
+                    if let Some(u) = chunk.usage {
+                        step_usage = Some(u);
+                    }
+                    for choice in chunk.choices {
+                        let delta = choice.delta;
+                        if let Some(c) = delta.content.filter(|s| !s.is_empty()) {
+                            step_content.push_str(&c);
+                            full_response_text.push_str(&c);
+                            let _ = tx.send(AgentEvent::Delta(c));
+                        }
+                        if let Some(tcs) = delta.tool_calls {
+                            for tc in tcs {
+                                let idx = tc.index;
+                                if idx >= tc_fragments.len() {
+                                    tc_fragments.resize(idx + 1, None);
+                                }
+                                let slot =
+                                    tc_fragments[idx].get_or_insert_with(|| (String::new(), String::new(), String::new()));
+                                if let Some(id) = tc.id {
+                                    slot.0 = id;
+                                }
+                                if let Some(f) = tc.function {
+                                    if let Some(n) = f.name {
+                                        slot.1 = n;
+                                    }
+                                    if let Some(a) = f.arguments {
+                                        slot.2.push_str(&a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(u) = step_usage {
                 total_prompt += u.prompt_tokens;
                 total_comp += u.completion_tokens;
                 total_all = total_all.max(u.total_tokens.max(u.prompt_tokens + u.completion_tokens));
                 total_cached += u.prompt_tokens_details.map(|d| d.cached_tokens).unwrap_or(0);
             }
 
-            let Some(choice) = parsed.choices.into_iter().next() else {
-                break;
-            };
-            let tool_calls = choice.message.tool_calls.unwrap_or_default();
+            let tool_calls: Vec<ToolCallMsg> = tc_fragments
+                .into_iter()
+                .filter_map(|slot|
+                    slot.map(|(id, name, args)| ToolCallMsg {
+                        id,
+                        kind: "function".into(),
+                        function: ToolCallFunction {
+                            name,
+                            arguments: args,
+                        },
+                    })
+                )
+                .collect();
             if tool_calls.is_empty() {
-                let content = choice.message.content.unwrap_or_default();
+                let content = std::mem::take(&mut full_response_text);
                 let _ = tx.send(AgentEvent::FinalAnswer(CompletionResult {
                     content,
                     prompt_tokens: total_prompt,
@@ -325,7 +465,7 @@ pub fn spawn_agent_loop(
 
             msgs.push(AgentMessage {
                 role: "assistant".into(),
-                content: choice.message.content,
+                content: Some(step_content),
                 tool_calls: Some(tool_calls.clone()),
                 tool_call_id: None,
             });
@@ -377,6 +517,7 @@ pub fn spawn_agent_loop(
                         &workspace_root,
                         role,
                         task,
+                        &cancel,
                     )
                     .await
                 } else {
